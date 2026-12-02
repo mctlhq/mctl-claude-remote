@@ -243,6 +243,60 @@ This stage only logs: it starts no turn and presses nothing. A prompt is logged 
 never by its text. An unreadable slot is unknown, not clear, so a prompt's clock keeps running
 through it. The clock lives in memory, so a waker restart counts an open prompt from the restart.
 
+## Slot autostart and the heartbeat check
+
+A power loss or hard reset of the host kills the slots (interactive Claude Code sessions on a pty).
+The bridge, its Valkey and the Codex daemon come back by themselves (launchd), the slots do not,
+and the registry keeps showing a stale `busy=1` with no one to alert (issue #192).
+
+**`ops/slot-heartbeat-check.sh`** reads `mctl-bridge sessions` and prints one status line:
+
+| exit | line | meaning |
+| --- | --- | --- |
+| 0 | `OK slots=a,b max_age_s=N ...` | every checked slot is registered and its heartbeat is no older than `MCTL_BRIDGE_STALE_S` (default 90 s; adapters beat every 10 s) |
+| 1 | `STALE b:dead(age_s=... live=...) ...` | a slot is absent, not registered, has no heartbeat or a stale one |
+| 2 | `UNKNOWN <why>` | the state could not be read: CLI failed or timed out, output not one JSON object, `ok` not true, a missing or mistyped field, an empty slot list, a negative age beyond 5 s of clock skew |
+
+2 is never "healthy", and one malformed record fails the whole read (a partial read is not a shorter
+list). Alert on any non-zero status. `MCTL_BRIDGE_CHECK_SLOTS=a,b` lists slots that must exist
+(without it every listed slot is checked). The script sends no notification and has no transport of
+its own: `MCTL_BRIDGE_CLI` names the bridge CLI to ask, so a host that can reach the bridge points it
+at a wrapper that runs `mctl-bridge "$@"` there. Heartbeat ages are computed by the CLI's clock
+against the bridge's, so keep both hosts on NTP.
+
+External scheduler (cron, a CI schedule, any monitor); the alert channel is the caller's choice:
+
+    */5 * * * * MCTL_BRIDGE_CLI=<wrapper> MCTL_BRIDGE_CHECK_SLOTS=a,b <bridge-dir>/slot-heartbeat-check.sh \
+        || <your-alerting-command> "slot check failed: exit $?"
+
+On the host itself, a launchd job with `StartInterval` 300 running `/bin/sh <bridge-dir>/slot-heartbeat-check.sh`
+works the same way; its non-zero exit is visible with `launchctl print`.
+
+**`ops/slot-autostart.sh`** (launchd template `ops/com.mctl.bridge-slot-autostart.plist`, `RunAtLoad` plus
+`StartInterval` 600) starts the slots after a boot. Per slot in `MCTL_BRIDGE_AUTOSTART_SLOTS`
+(`a=<repo dir> b=<repo dir>`):
+
+- waits, bounded (`MCTL_BRIDGE_AUTOSTART_TRIES` x `MCTL_BRIDGE_AUTOSTART_INTERVAL_S`, default 60 x 5 s), for
+  `mctl-bridge sessions` to answer; if it never does: exit 2, nothing touched;
+- live (fresh heartbeat): untouched, whatever `busy` says;
+- not live and a task still in flight: untouched (`HOLD`, exit 1); run `mctl-bridge sweep` or ask the operator;
+- dead (no or stale heartbeat, nothing in flight): `slot.sh start <slot> <repo dir>`, a fresh session. The new
+  registration resets the busy flag and settles the dead session's open tasks as `delivery_unknown`; the
+  script never writes to Valkey;
+- a slot whose session is running but unregistered is not started a second time.
+
+It never presses a key. `slot.sh start` ends at the development-channel dialog, which this repository leaves
+to the orchestrator or the operator, so autostart stops there: the line says `NEEDS-DIALOG kind=... hash=...`
+(kind and hash only, never the prompt text) and the exit is 3. Until the dialog rule for the orchestrator
+(#191) is in place, expect exit 3 after every boot and answer it as today. Exit codes: 0 all live, 1 start
+failed / hold / not registered, 2 could not observe, 3 needs a dialog (2 outranks 3, 3 outranks 1).
+The log is `~/Library/Logs/mctl-bridge/slot-autostart.log` (rotated once at 1 MiB, mode 600; slot names, ages,
+task ids and prompt hashes only). One run at a time (lock directory under `<bridge-dir>/run`).
+
+`ops/install.sh` copies the scripts into `<bridge-dir>` and installs no job. Installing the autostart job is
+a separate operator step: render the plist (`@H@`, `@HOME@`, `@PORT@`, `@SLOT_A_REPO@`, `@SLOT_B_REPO@`), put
+it in `~/Library/LaunchAgents` and `launchctl bootstrap gui/$(id -u)` it.
+
 ## Reading and writing the Codex thread
 
 `mctl-publish` is how the orchestrator writes to GitHub, as `mctl-codex[bot]`. That GitHub App

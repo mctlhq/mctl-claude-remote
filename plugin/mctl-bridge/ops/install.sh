@@ -71,9 +71,11 @@ cp $SRC/ops/mctl-bridge $SRC/ops/mctl-codex $SRC/ops/mctl-publish $SRC/ops/mctl-
 chmod 755 $H/mctl-bridge $H/mctl-codex $H/mctl-publish $H/mctl-devloop $H/slot.sh $H/watch.sh
 # Scripts launchd runs on a timer: swap by rename, never overwrite in place, so a run that
 # is executing right now (the updater runs this very script) keeps its old file intact.
-for f in codex-remote-guard.sh bridge-updater.sh wake-state.sh; do
+for f in codex-remote-guard.sh bridge-updater.sh wake-state.sh slot-autostart.sh slot-heartbeat-check.sh slot-liveness.py; do
   cp $SRC/ops/$f $H/$f.new && chmod 755 $H/$f.new && mv -f $H/$f.new $H/$f
 done
+# The slot autostart and heartbeat check are copied only: their launchd job is installed by the
+# operator, with the slot repositories filled in (README, "Slot autostart and the heartbeat check").
 # What the updater needs: the thread to wake. It records the installed release in
 # $H/VERSION itself, only after this script exits 0.
 print -r -- "$THREAD_ID" > $H/etc/thread-id
