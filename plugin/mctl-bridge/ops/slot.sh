@@ -15,6 +15,8 @@
 #   slot.sh state <slot>              JSON: alive, seconds since last output, prompt (not heartbeat)
 #   slot.sh keys <slot> <string>      type into the slot (printf escapes: \r = Enter)
 #   slot.sh list                      running slots
+#   slot.sh status <slot>             prints running (exit 0) or absent (exit 3); any other exit is
+#                                     UNKNOWN (cannot tell): never read that as "absent"
 #
 # Slots run in --permission-mode default, never with --dangerously-skip-permissions.
 # The bridge's own tools and a fixed list of local work (see "Permission rules" below) are
@@ -90,7 +92,14 @@ case $cmd in
     fi
     slotctx $s
     as_ test -d "$repo" || { echo "no such dir $repo (as ${U:-the operator})" >&2; exit 2; }
-    if running | grep -qx "$s"; then echo "slot $s already running" >&2; exit 1; fi
+    # Three outcomes, not two: an error while asking (sudo, the socket, a timeout) is UNKNOWN and
+    # refuses the start, because a second session over a running one is worse than no start.
+    st=0; ( cd /; as_ $PY -I $PTY status $D >/dev/null 2>&1 ) || st=$?
+    case $st in
+      0) echo "slot $s already running" >&2; exit 1 ;;
+      3) ;;
+      *) echo "slot $s: cannot tell whether it is running (status exit $st); not starting" >&2; exit 1 ;;
+    esac
     n=$(running | grep -c . || true)
     (( n < MAX )) || { echo "already $n slots running (limit $MAX)" >&2; exit 1; }
     d=$D
@@ -271,6 +280,13 @@ RUN
     s=${1:?slot}; slotctx $s; as_ $PY -I $PTY keys $D "${2:?string}"
     ;;
   list) running ;;
+  status)  # running (0) | absent (3) | UNKNOWN (anything else)
+    s=${1:?slot}
+    [[ $s =~ ^[a-z0-9][a-z0-9-]{0,30}$ ]] || { echo "bad slot name" >&2; exit 2; }
+    slotctx $s
+    st=0; ( cd /; as_ $PY -I $PTY status $D ) >/dev/null 2>&1 || st=$?
+    case $st in 0) echo running; exit 0 ;; 3) echo absent; exit 3 ;; *) echo "UNKNOWN (status exit $st)" >&2; exit 1 ;; esac
+    ;;
   session-id)  # the running slot's current session id, from the hook's state file
     s=${1:?slot}
     [[ $s =~ ^[a-z0-9][a-z0-9-]{0,30}$ ]] || { echo "bad slot name" >&2; exit 2; }

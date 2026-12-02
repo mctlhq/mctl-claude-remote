@@ -253,49 +253,72 @@ and the registry keeps showing a stale `busy=1` with no one to alert (issue #192
 
 | exit | line | meaning |
 | --- | --- | --- |
-| 0 | `OK slots=a,b max_age_s=N ...` | every checked slot is registered and its heartbeat is no older than `MCTL_BRIDGE_STALE_S` (default 90 s; adapters beat every 10 s) |
-| 1 | `STALE b:dead(age_s=... live=...) ...` | a slot is absent, not registered, has no heartbeat or a stale one |
-| 2 | `UNKNOWN <why>` | the state could not be read: CLI failed or timed out, output not one JSON object, `ok` not true, a missing or mistyped field, an empty slot list, a negative age beyond 5 s of clock skew |
+| 0 | `OK slots=a,b max_age_s=N ...` | every named slot is registered and its heartbeat is no older than `MCTL_BRIDGE_STALE_S` (default 90 s; adapters beat every 10 s) |
+| 1 | `STALE b:dead(age_s=... live=...) ...` | a named slot is absent, not registered, has no heartbeat or a stale one |
+| 2 | `UNKNOWN <why>` | the state could not be read |
 
-2 is never "healthy", and one malformed record fails the whole read (a partial read is not a shorter
-list). Alert on any non-zero status. `MCTL_BRIDGE_CHECK_SLOTS=a,b` lists slots that must exist
-(without it every listed slot is checked). The script sends no notification and has no transport of
-its own: `MCTL_BRIDGE_CLI` names the bridge CLI to ask, so a host that can reach the bridge points it
-at a wrapper that runs `mctl-bridge "$@"` there. Heartbeat ages are computed by the CLI's clock
-against the bridge's, so keep both hosts on NTP.
+The slots to check are named in `MCTL_BRIDGE_CHECK_SLOTS=a,b` (required: no list is exit 2). Only those
+count; other registry entries (an adapter test, a scratch slot) are validated but neither make the result
+OK nor stale. Exit 2 is never "healthy" and covers: the CLI failing or timing out, stdout that is not
+exactly one JSON document (two documents, trailing text, a log line in front, empty), `ok` not true, an
+empty slot list, any record with a missing, null or mistyped field (`inflight` included), a number that is
+not finite or too large, and a negative age beyond 5 s of clock skew. One bad record fails the whole read
+(a partial read is not a shorter list). Alert on any non-zero status. The script sends no notification and
+has no transport of its own: `MCTL_BRIDGE_CLI` names the CLI to ask, so a host that can reach the bridge
+points it at a wrapper that runs `mctl-bridge "$@"` there. Ages are computed by the CLI's clock against
+the bridge's, so keep both hosts on NTP.
 
 External scheduler (cron, a CI schedule, any monitor); the alert channel is the caller's choice:
 
     */5 * * * * MCTL_BRIDGE_CLI=<wrapper> MCTL_BRIDGE_CHECK_SLOTS=a,b <bridge-dir>/slot-heartbeat-check.sh \
-        || <your-alerting-command> "slot check failed: exit $?"
+        || <your-alerting-command> "slot check failed"
 
-On the host itself, a launchd job with `StartInterval` 300 running `/bin/sh <bridge-dir>/slot-heartbeat-check.sh`
-works the same way; its non-zero exit is visible with `launchctl print`.
+On the host itself the same command can run from a launchd job with `StartInterval` 300.
 
-**`ops/slot-autostart.sh`** (launchd template `ops/com.mctl.bridge-slot-autostart.plist`, `RunAtLoad` plus
-`StartInterval` 600) starts the slots after a boot. Per slot in `MCTL_BRIDGE_AUTOSTART_SLOTS`
-(`a=<repo dir> b=<repo dir>`):
+**`ops/slot-autostart.sh`** (a wrapper for `ops/slot-autostart.py`; launchd template
+`ops/com.mctl.bridge-slot-autostart.plist`) starts the slots after a boot. The template is **boot-only**:
+`RunAtLoad`, no `StartInterval`, no `KeepAlive`. It does not supervise: a slot an operator stops on
+purpose stays stopped until the next boot, and a slot that should not come back after a reboot is simply
+left out of `MCTL_BRIDGE_AUTOSTART_SLOTS` (`a=<repo dir> b=<repo dir>`, shell-style words, quote a dir that
+has a space, nothing is globbed). Detecting a slot that dies later is the heartbeat check's job.
 
-- waits, bounded (`MCTL_BRIDGE_AUTOSTART_TRIES` x `MCTL_BRIDGE_AUTOSTART_INTERVAL_S`, default 60 x 5 s), for
-  `mctl-bridge sessions` to answer; if it never does: exit 2, nothing touched;
-- live (fresh heartbeat): untouched, whatever `busy` says;
-- not live and a task still in flight: untouched (`HOLD`, exit 1); run `mctl-bridge sweep` or ask the operator;
-- dead (no or stale heartbeat, nothing in flight): `slot.sh start <slot> <repo dir>`, a fresh session. The new
-  registration resets the busy flag and settles the dead session's open tasks as `delivery_unknown`; the
-  script never writes to Valkey;
-- a slot whose session is running but unregistered is not started a second time.
+Per slot, in order:
 
-It never presses a key. `slot.sh start` ends at the development-channel dialog, which this repository leaves
-to the orchestrator or the operator, so autostart stops there: the line says `NEEDS-DIALOG kind=... hash=...`
-(kind and hash only, never the prompt text) and the exit is 3. Until the dialog rule for the orchestrator
-(#191) is in place, expect exit 3 after every boot and answer it as today. Exit codes: 0 all live, 1 start
-failed / hold / not registered, 2 could not observe, 3 needs a dialog (2 outranks 3, 3 outranks 1).
-The log is `~/Library/Logs/mctl-bridge/slot-autostart.log` (rotated once at 1 MiB, mode 600; slot names, ages,
-task ids and prompt hashes only). One run at a time (lock directory under `<bridge-dir>/run`).
+1. Wait for `mctl-bridge sessions` to answer cleanly (same strict reading as the check; an empty slot
+   list is not a clean answer, so a brand-new registry needs one manual `slot.sh start` first).
+2. Live (fresh heartbeat): untouched, whatever `busy` says. Not live but a task still in flight: untouched
+   (`HOLD`, exit 1); run `mctl-bridge sweep` or ask the operator.
+3. Dead: ask `slot.sh status <slot>`, the same check `slot.sh start` makes: `running` means never start
+   a second session; `absent` (exit 3) permits a start; every other outcome (an error from sudo, the
+   socket, a timeout) is UNKNOWN, exit 2, and never permits a start.
+4. Queued tasks: the new registration cancels a slot's queued tasks (`addressee_changed`), so a slot with
+   queued tasks is not started (`HOLD`, exit 1) and an unreadable `mctl-bridge tasks` is UNKNOWN (exit 2).
+5. `slot.sh start <slot> <repo dir>`: a fresh session, no `--resume`.
 
-`ops/install.sh` copies the scripts into `<bridge-dir>` and installs no job. Installing the autostart job is
-a separate operator step: render the plist (`@H@`, `@HOME@`, `@PORT@`, `@SLOT_A_REPO@`, `@SLOT_B_REPO@`), put
-it in `~/Library/LaunchAgents` and `launchctl bootstrap gui/$(id -u)` it.
+What a start does to Valkey is the same as a manual one and cannot be avoided from here: it creates or
+resets the slot's Valkey user (`ACL SETUSER`, `SADD slots-allowed`, `ACL SAVE`), rewrites the slot's
+files, and the new registration settles the dead session's other open tasks as `delivery_unknown`
+(for the operator to resolve) and resets the busy flag. The script itself never writes to Valkey.
+
+It never presses a key. `slot.sh start` ends at the development-channel dialog, which this repository
+leaves to the orchestrator or the operator, so autostart only reads `slot.sh prompt`: the line says
+`NEEDS-DIALOG kind=... hash=...` (kind and hash, never the text) and the exit is 3. Until the dialog rule
+for the orchestrator (#191) is in place, expect exit 3 after every boot.
+
+Exit codes: 0 all live or started and registered; 1 a start failed, a hold, a slot that did not register,
+another run active; 2 could not observe (bridge not ready, malformed reply, unknown process state,
+deadline, bad configuration); 3 a start dialog is waiting. Worst wins: 2, then 3, then 1.
+One run at a time: an exclusive lock on `<bridge-dir>/run/slot-autostart.lock`, released by the kernel
+when the process dies (no stale lock, no pid to reuse). One deadline covers the whole run, every call
+included: `MCTL_BRIDGE_AUTOSTART_DEADLINE_S`, default 300; each call is also cut to what is left of it,
+and SIGTERM, SIGHUP or SIGINT end the run with exit 2. The log is
+`~/Library/Logs/mctl-bridge/slot-autostart.log`, rotated once at 1 MiB under the lock, mode 600
+(tightened if it already existed), slot names, ages, task counts and prompt hashes only. A log that cannot
+be prepared is an error (exit 2), not silence.
+
+`ops/install.sh` copies the scripts into `<bridge-dir>` and installs no job. Installing the autostart job
+is a separate operator step: render the plist (`@H@`, `@HOME@`, `@PORT@`, `@SLOT_A_REPO@`,
+`@SLOT_B_REPO@`), put it in `~/Library/LaunchAgents` and `launchctl bootstrap gui/$(id -u)` it.
 
 ## Reading and writing the Codex thread
 

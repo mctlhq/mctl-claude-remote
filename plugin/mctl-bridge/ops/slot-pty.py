@@ -6,6 +6,9 @@ session and read its output:
 
   slot-pty.py start <dir> <cmd> [args...]   daemonize; <dir>/ctl.sock, <dir>/screen.log
   slot-pty.py ping  <dir>                   exit 0 if the session is alive
+  slot-pty.py status <dir>                  exit 0 session alive, 3 confirmed absent (no socket, nothing
+                                            listening, or the host answered "dead"), anything else
+                                            (permission, timeout, odd answer) = UNKNOWN: never "absent"
   slot-pty.py keys  <dir> <text>            type text (use \\r for Enter, \\x03 for Ctrl+C)
   slot-pty.py show  <dir> [lines]           last lines of the RENDERED screen (a small terminal emulator
                                             applies cursor moves, so redraws and spaces survive)
@@ -345,6 +348,16 @@ def main():
     elif cmd == "ping":
         try: sys.exit(0 if call(sys.argv[2], b"P") == b"alive" else 1)
         except OSError: sys.exit(1)
+    elif cmd == "status":
+        try:
+            reply = call(sys.argv[2], b"P")
+        except (FileNotFoundError, ConnectionRefusedError):
+            sys.exit(3)  # no socket, or a socket nobody listens on: the host is gone
+        except OSError as e:
+            sys.exit(f"slot host state UNKNOWN ({e.__class__.__name__})")
+        if reply == b"alive": sys.exit(0)
+        if reply == b"dead": sys.exit(3)
+        sys.exit("slot host state UNKNOWN (unexpected answer)")
     elif cmd == "keys":
         text = sys.argv[3].encode().decode("unicode_escape").encode("latin-1")
         sys.stdout.write(call(sys.argv[2], b"K" + text).decode() + "\n")

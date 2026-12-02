@@ -17,7 +17,6 @@
     <key>MCTL_BRIDGE_AUTOSTART_SLOTS</key><string>a=@SLOT_A_REPO@ b=@SLOT_B_REPO@</string>
   </dict>
   <key>RunAtLoad</key><true/>
-  <key>StartInterval</key><integer>600</integer>
   <key>ProcessType</key><string>Background</string>
   <key>StandardOutPath</key><string>/dev/null</string>
   <key>StandardErrorPath</key><string>/dev/null</string>
