@@ -14,7 +14,10 @@ space; no globbing happens):
   3. process state is `slot.sh status`: running -> never started again; absent -> may start; anything
      else is UNKNOWN and NEVER permits a start (the manual `slot.sh start` makes the same check);
   4. queue check: the new registration cancels queued tasks of the slot (addressee_changed), so a slot
-     with queued tasks is NOT started (HOLD) and an unreadable `tasks` reply is UNKNOWN: no start;
+     with queued tasks is NOT started (HOLD) and an unreadable `tasks` reply is UNKNOWN: no start. The
+     check runs twice, the second time (after a fresh sessions read) immediately before the start call.
+     It is best effort: a task queued after the last check can still be cancelled; closing that window
+     needs a change inside bridge.lua. Boot is the intended time: nothing sends tasks to a dead slot;
   5. `slot.sh start <slot> <repo dir>` (fresh session), then a bounded wait for registration.
 
 Side effects of `slot.sh start`, same as a manual start, not avoidable from here: it creates or resets
@@ -27,8 +30,11 @@ leaves to the orchestrator or the operator; when the slot has not registered and
 the status line says NEEDS-DIALOG (kind and hash only) and the exit is 3.
 
 One run at a time: an exclusive lock on <bridge-dir>/run/slot-autostart.lock that the kernel drops when
-the process dies. ONE deadline (MCTL_BRIDGE_AUTOSTART_DEADLINE_S, default 300) covers the whole run, every
-CLI and slot.sh call included; SIGTERM/HUP/INT end the run with exit 2 after cleanup.
+the process dies; a run that cannot take it touches no log file. ONE deadline (MCTL_BRIDGE_AUTOSTART_DEADLINE_S;
+default: the bridge wait + per slot (start cap + registration wait) + 30 s margin, computed and logged)
+covers the whole run, every CLI and slot.sh call included. Child stdout goes to a temp file, so a detached
+grandchild cannot hold a call open. SIGTERM/HUP/INT end the run with exit 2 after cleanup (they derive from
+BaseException: no `except Exception` can swallow them).
 
 Exit: 0 every slot live or started and registered; 1 a start failed, a slot is held (task in flight or
 queued tasks) or did not register, another run is active; 2 could not observe (bridge not ready, malformed
@@ -36,8 +42,8 @@ reply, unknown process state, deadline, bad configuration); 3 a slot waits for a
 Worst wins: 2, then 3, then 1.
 
 Environment: MCTL_BRIDGE_HOME (~/mctl-bridge), MCTL_BRIDGE_AUTOSTART_SLOTS (required),
-MCTL_BRIDGE_STALE_S (90), MCTL_BRIDGE_AUTOSTART_TRIES (60) x MCTL_BRIDGE_AUTOSTART_INTERVAL_S (5) for the
-bridge wait, MCTL_BRIDGE_AUTOSTART_REG_TRIES (12) for the registration wait, MCTL_BRIDGE_AUTOSTART_DEADLINE_S,
+MCTL_BRIDGE_STALE_S (90), MCTL_BRIDGE_AUTOSTART_TRIES (24) x MCTL_BRIDGE_AUTOSTART_INTERVAL_S (5) for the
+bridge wait, MCTL_BRIDGE_AUTOSTART_START_TIMEOUT_S (120) for one slot.sh start, MCTL_BRIDGE_AUTOSTART_REG_TRIES (12) for the registration wait, MCTL_BRIDGE_AUTOSTART_DEADLINE_S (see above),
 MCTL_BRIDGE_AUTOSTART_LOG (~/Library/Logs/mctl-bridge/slot-autostart.log), MCTL_BRIDGE_AUTOSTART_LOG_MAX
 (1048576 bytes, one rotated copy). Test seams: MCTL_BRIDGE_CLI, MCTL_BRIDGE_SLOT_SH.
 Logs hold slot names, ages, task counts and prompt hashes only: no passwords, no prompt text, no paths.
@@ -45,6 +51,7 @@ Logs hold slot names, ages, task counts and prompt hashes only: no passwords, no
 import fcntl
 import importlib.util
 import json
+import math
 import os
 import shlex
 import signal
@@ -57,17 +64,22 @@ _spec = importlib.util.spec_from_file_location("slot_liveness", os.path.join(HER
 L = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(L)
 
-
-class Deadline(Exception):
-    pass
+MARGIN_S = 30
 
 
-class Terminated(Exception):
-    pass
+class Deadline(BaseException):
+    """The run's one deadline ran out. A BaseException so no `except Exception` swallows it."""
 
 
-def num(name, default):
-    return float(os.environ.get(name, default))
+class Terminated(BaseException):
+    """SIGTERM / SIGHUP / SIGINT. A BaseException so no `except Exception` can swallow it."""
+
+
+def num(name, default, lo=0.0, hi=1e7):
+    v = float(os.environ.get(name, default))
+    if not (math.isfinite(v) and lo <= v <= hi):
+        raise ValueError("%s must be a finite number between %g and %g" % (name, lo, hi))
+    return v
 
 
 class Run:
@@ -75,17 +87,22 @@ class Run:
         self.home = os.environ.get("MCTL_BRIDGE_HOME") or os.path.join(os.path.expanduser("~"), "mctl-bridge")
         self.cli = os.environ.get("MCTL_BRIDGE_CLI") or os.path.join(self.home, "mctl-bridge")
         self.slot_sh = os.environ.get("MCTL_BRIDGE_SLOT_SH") or os.path.join(self.home, "slot.sh")
-        self.stale_s = num("MCTL_BRIDGE_STALE_S", "90")
-        self.tries = int(num("MCTL_BRIDGE_AUTOSTART_TRIES", "60"))
-        self.reg_tries = int(num("MCTL_BRIDGE_AUTOSTART_REG_TRIES", "12"))
-        self.interval = num("MCTL_BRIDGE_AUTOSTART_INTERVAL_S", "5")
-        self.total = num("MCTL_BRIDGE_AUTOSTART_DEADLINE_S", "300")
         self.log = os.environ.get("MCTL_BRIDGE_AUTOSTART_LOG") or os.path.join(os.path.expanduser("~"), "Library", "Logs", "mctl-bridge", "slot-autostart.log")
-        self.log_max = int(num("MCTL_BRIDGE_AUTOSTART_LOG_MAX", "1048576"))
-        if not (self.total > 0 and self.stale_s > 0 and self.interval >= 0):
-            raise ValueError("deadline, stale-s must be positive")
-        self.t0 = time.monotonic()
+        self.logging = False
         self.rc = 0
+        self.t0 = time.monotonic()
+        self.total = 1e9
+
+    def configure(self, nslots):
+        """Numeric knobs, read after the log exists so a bad value reaches the log."""
+        self.stale_s = num("MCTL_BRIDGE_STALE_S", "90", 1, 86400)
+        self.tries = int(num("MCTL_BRIDGE_AUTOSTART_TRIES", "24", 1, 10000))
+        self.reg_tries = int(num("MCTL_BRIDGE_AUTOSTART_REG_TRIES", "12", 1, 10000))
+        self.interval = num("MCTL_BRIDGE_AUTOSTART_INTERVAL_S", "5", 0, 3600)
+        self.start_cap = num("MCTL_BRIDGE_AUTOSTART_START_TIMEOUT_S", "120", 1, 3600)
+        # worst case: the bridge wait, then for every slot a start and a registration wait, plus a margin
+        self.worst = self.tries * self.interval + nslots * (self.start_cap + self.reg_tries * self.interval) + MARGIN_S
+        self.total = num("MCTL_BRIDGE_AUTOSTART_DEADLINE_S", str(self.worst), 1, 86400)
 
     # ---- time ----
     def remaining(self):
@@ -102,10 +119,11 @@ class Run:
 
     # ---- log ----
     def prepare_log(self):
-        d = os.path.dirname(self.log)
-        os.makedirs(d, mode=0o700, exist_ok=True)
+        """Runs under the run lock only: rotation and creation are never done by a run that lost the lock."""
+        log_max = int(num("MCTL_BRIDGE_AUTOSTART_LOG_MAX", "1048576", 1, 1 << 30))
+        os.makedirs(os.path.dirname(self.log), mode=0o700, exist_ok=True)
         try:
-            if os.path.getsize(self.log) > self.log_max:
+            if os.path.getsize(self.log) > log_max:
                 os.replace(self.log, self.log + ".1")
         except FileNotFoundError:
             pass
@@ -114,10 +132,13 @@ class Run:
         os.close(fd)
         if os.path.exists(self.log + ".1"):
             os.chmod(self.log + ".1", 0o600)
+        self.logging = True
 
     def say(self, msg):
         line = "%s slot-autostart: %s" % (datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), msg)
         print(line, flush=True)
+        if not self.logging:
+            return
         try:
             fd = os.open(self.log, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
             try:
@@ -134,9 +155,13 @@ class Run:
 
     # ---- reads ----
     def sessions(self, names):
+        """Strict read of `sessions`; the entries of ALL configured slots are checked, the states of `names` returned."""
         slots = L.read_sessions(self.cli, self.budget(20))
-        known = L.classify(slots, self.stale_s * 1000)
+        known = L.classify(slots, self.stale_s * 1000, set(self.all_names))
         return {n: known.get(n, ("absent", False, None, "")) for n in names}
+
+    def queued(self, slot):
+        return L.queued_tasks(self.cli, self.budget(20)).get(slot, 0)
 
     def proc_state(self, slot):
         """running | absent | unknown, from `slot.sh status` (0 running, 3 absent, anything else unknown)."""
@@ -161,23 +186,24 @@ class Run:
                 return ("pending", str(p.get("kind", "?"))[:20], str(d.get("hash") or "?")[:12])
             if d["pending"] is False:
                 return ("none",)
-        except Exception:  # includes a timed-out call: UNKNOWN, never "no dialog"
+        except Exception:  # a timed-out or garbled read: UNKNOWN, never "no dialog". (Signals and the deadline are BaseException and pass.)
             pass
         return ("unknown",)
 
     # ---- the work ----
-    def wait_bridge(self, names):
+    def wait_bridge(self):
         last = ""
-        for i in range(max(self.tries, 1)):
+        for i in range(self.tries):
             try:
-                return self.sessions(names), i + 1
+                self.sessions(self.all_names)
+                return i + 1
             except L.Unknown as e:
                 last = str(e)
             if i + 1 < self.tries:
                 self.pause()
         self.say("UNKNOWN the bridge did not answer 'sessions' cleanly after %d tries %ds apart (last: %s); no slot was touched" % (self.tries, self.interval, last))
         self.note(2)
-        return None, 0
+        return 0
 
     def one(self, slot, repo):
         try:
@@ -199,17 +225,10 @@ class Run:
         if proc == "running":
             self.say("slot %s not live (%s) but its session is running: not started again" % (slot, det))
         else:
+            if self.start_gate(slot, det) is not True:
+                return
             try:
-                queued = L.queued_tasks(self.cli, self.budget(20)).get(slot, 0)
-            except L.Unknown as e:
-                self.say("UNKNOWN slot %s: queued tasks could not be read (%s); not starting" % (slot, e))
-                return self.note(2)
-            if queued:
-                self.say("slot %s HOLD (%s): %d queued task(s) would be cancelled by the new registration; not started, resolve them or start the slot by hand" % (slot, det, queued))
-                return self.note(1)
-            self.say("slot %s not live (%s): starting a fresh session" % (slot, det))
-            try:
-                rc, _ = L.run_cmd([self.slot_sh, "start", slot, repo], self.budget(120))
+                rc, _ = L.run_cmd([self.slot_sh, "start", slot, repo], self.budget(self.start_cap))
             except L.Unknown:
                 if self.remaining() <= 0:
                     raise Deadline()
@@ -235,6 +254,30 @@ class Run:
             self.say("UNKNOWN slot %s did not register and its screen could not be read" % slot)
             self.note(2)
 
+    def start_gate(self, slot, det):
+        """The last look before `slot.sh start`: queued tasks (the new registration cancels them) and a
+        fresh sessions read, twice, the second time right before the call. True = go. Anything unreadable
+        is UNKNOWN (exit 2, no start). Best effort: a task queued after this is still cancelled."""
+        try:
+            q = self.queued(slot)
+            if not q:
+                state = self.sessions([slot])[slot][0]  # still dead? (a slot that came up meanwhile is left alone)
+                if state != "dead" and state != "absent":
+                    self.say("slot %s is now %s: not started" % (slot, state))
+                    self.note(1 if state == "hold" else 0)
+                    return False
+                q = self.queued(slot)
+        except L.Unknown as e:
+            self.say("UNKNOWN slot %s: queued tasks or the slot state could not be read (%s); not starting" % (slot, e))
+            self.note(2)
+            return False
+        if q:
+            self.say("slot %s HOLD (%s): %d queued task(s) would be cancelled by the new registration; not started, resolve them or start the slot by hand" % (slot, det, q))
+            self.note(1)
+            return False
+        self.say("slot %s not live (%s): starting a fresh session" % (slot, det))
+        return True
+
 
 def parse_slots(text):
     if not text.strip():
@@ -259,26 +302,41 @@ def on_signal(signum, frame):
 
 
 def main():
+    r = Run()
+    # 1. the lock, before anything is written: a run that loses it creates and rotates nothing
     try:
-        r = Run()
-        slots = parse_slots(os.environ.get("MCTL_BRIDGE_AUTOSTART_SLOTS", ""))
-        r.prepare_log()
-        os.makedirs(os.path.join(r.home, "run"), mode=0o700, exist_ok=True)
-        lockfd = os.open(os.path.join(r.home, "run", "slot-autostart.lock"), os.O_RDWR | os.O_CREAT, 0o600)
-    except (ValueError, OSError) as e:
-        print("slot-autostart: UNKNOWN %s" % (e if isinstance(e, ValueError) else "cannot prepare the log or lock (%s)" % e.__class__.__name__))
+        rundir = os.path.join(r.home, "run")
+        os.makedirs(rundir, mode=0o700, exist_ok=True)
+        lockfd = os.open(os.path.join(rundir, "slot-autostart.lock"), os.O_RDWR | os.O_CREAT, 0o600)
+    except OSError as e:
+        print("slot-autostart: UNKNOWN cannot prepare the run lock (%s)" % e.__class__.__name__)
         return 2
     try:
         fcntl.flock(lockfd, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError:
-        r.say("another run is active; nothing done")
+        print("slot-autostart: another run is active; nothing done")
         return 1
-    for s in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
-        signal.signal(s, on_signal)
+    for sg in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+        signal.signal(sg, on_signal)
+    # 2. the log, under the lock; from here on every message, configuration errors included, is logged
     try:
-        names = [n for n, _ in slots]
-        got, tries = r.wait_bridge(names)
-        if got is None:
+        r.prepare_log()
+    except (ValueError, OSError, OverflowError) as e:
+        print("slot-autostart: UNKNOWN cannot prepare the log (%s)" % (e if isinstance(e, ValueError) else e.__class__.__name__))
+        return 2
+    try:
+        slots = parse_slots(os.environ.get("MCTL_BRIDGE_AUTOSTART_SLOTS", ""))
+        r.all_names = [n for n, _ in slots]
+        r.configure(len(slots))
+    except (ValueError, OverflowError) as e:
+        r.say("UNKNOWN bad configuration: %s" % e)
+        return 2
+    try:
+        r.say("run budget: deadline %ds (bridge wait up to %ds; per slot a start up to %ds and a registration wait up to %ds)" % (r.total, r.tries * r.interval, r.start_cap, r.reg_tries * r.interval))
+        if r.total < r.worst:
+            r.say("WARNING the deadline is below the worst case of %ds: a slow boot can end in exit 2" % r.worst)
+        tries = r.wait_bridge()
+        if not tries:
             return r.rc
         r.say("bridge ready after %d read(s)" % tries)
         for n, repo in slots:
@@ -299,4 +357,7 @@ def main():
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except (Terminated, Deadline):  # a signal before the main try block was entered
+        sys.exit(2)

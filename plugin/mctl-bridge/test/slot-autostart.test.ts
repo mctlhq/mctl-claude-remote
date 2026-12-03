@@ -25,7 +25,7 @@ const CLI_SRC = path.join(OPS, "..", "src", "cli.ts");
 
 type Slot = Record<string, unknown>;
 const sessions = (slots: Slot[]) => JSON.stringify({ ok: true, slots });
-const slot = (name: string, o: Slot = {}): Slot => ({ slot: name, conn_id: "c1", epoch: "3", busy: "0", inflight: "", heartbeat: "1", heartbeat_age_ms: 4000, live: true, ...o });
+const slot = (name: string, o: Slot = {}): Slot => ({ slot: name, uuid: `u-${name}`, conn_id: "c1", epoch: "3", pid: "4242", pid_start: "Tue", cwd: `/srv/checkouts/${name}`, busy: "0", inflight: "", heartbeat: "1", heartbeat_age_ms: 4000, live: true, ...o });
 // What the bridge shows after a reset: fenced (no conn_id), stale busy, an old heartbeat.
 const dead = (name: string, o: Slot = {}): Slot => slot(name, { conn_id: "", busy: "1", heartbeat_age_ms: 74_400_000, live: false, ...o });
 
@@ -91,7 +91,6 @@ esac`);
       MCTL_BRIDGE_AUTOSTART_TRIES: "3",
       MCTL_BRIDGE_AUTOSTART_REG_TRIES: "2",
       MCTL_BRIDGE_AUTOSTART_INTERVAL_S: "0",
-      MCTL_BRIDGE_AUTOSTART_DEADLINE_S: "60",
       MCTL_BRIDGE_AUTOSTART_LOG: path.join(dir, "logs", "autostart.log"),
     },
     calls: () => (fs.existsSync(path.join(dir, "calls")) ? fs.readFileSync(path.join(dir, "calls"), "utf8").split("\n").filter((l) => l.startsWith("slot.sh")) : []),
@@ -172,6 +171,8 @@ describe("heartbeat check: exit 0 ok / 1 stale / 2 cannot observe", () => {
     // a partial read: the first record is healthy, the second one is broken. Not "a shorter list".
     ["one healthy and one malformed record", { "sessions.json": sessions([slot("a"), { slot: "b" }]) }],
     ["the same slot twice", { "sessions.json": sessions([slot("a"), slot("a")]) }],
+    ["a duplicate key in a slot record (inflight null, then empty)", { "sessions.json": sessions([slot("a")]).replace('"inflight":""', '"inflight":null,"inflight":""') }],
+    ["a duplicate top-level key", { "sessions.json": sessions([slot("a")]).replace('{"ok":true,', '{"ok":false,"ok":true,') }],
     ["two JSON documents on stdout", { "sessions.json": sessions([slot("a")]) + "\n" + sessions([slot("a")]) }],
     ["trailing garbage after the document", { "sessions.json": sessions([slot("a")]) + " trailing" }],
     ["log line before the document", { "sessions.json": "warning: x\n" + sessions([slot("a")]) }],
@@ -198,14 +199,31 @@ describe("heartbeat check: exit 0 ok / 1 stale / 2 cannot observe", () => {
   });
 
   test("a registry entry that is not a named slot neither makes the result OK nor counts", () => {
-    // an adapter test left a live entry in /tmp: with a and b named, both are absent -> stale, not ok
+    // a leftover adapter-test entry (cwd /tmp) next to a healthy named slot: the named slot decides
+    const ok = check({ "sessions.json": sessions([slot("a"), slot("adva", { cwd: "/tmp", heartbeat_age_ms: 9e9, live: false })]) }, { MCTL_BRIDGE_CHECK_SLOTS: "a" });
+    expect(ok.code).toBe(0);
+  });
+
+  test("a registry holding none of the named slots (only an adapter entry) is 2, not 1 and not 0", () => {
     const f = { "sessions.json": sessions([slot("adva", { cwd: "/tmp" })]) };
     const r = check(f, { MCTL_BRIDGE_CHECK_SLOTS: "a,b" });
-    expect(r.code).toBe(1);
-    expect(r.out).toContain("a:absent");
-    // and an extra stale entry does not turn a healthy named slot stale
-    const ok = check({ "sessions.json": sessions([slot("a"), slot("adva", { heartbeat_age_ms: 9e9, live: false })]) }, { MCTL_BRIDGE_CHECK_SLOTS: "a" });
-    expect(ok.code).toBe(0);
+    expect(r.code).toBe(2);
+    expect(r.out).toContain("none of the named slots");
+  });
+
+  test("a NAMED entry must look like a real registration: an adapter entry named explicitly is 2, never OK", () => {
+    for (const cwd of ["/tmp", "/tmp/x", "/private/tmp/x", "/var/folders/ab/cd", "/private/var/folders/ab/cd/T/x", "/srv/../tmp/x"]) {
+      const r = check({ "sessions.json": sessions([slot("adva", { cwd })]) }, { MCTL_BRIDGE_CHECK_SLOTS: "adva" });
+      expect(r.code, cwd).toBe(2);
+      expect(r.out).toContain("not a real slot registration");
+    }
+    for (const bad of [{ uuid: "" }, { epoch: "x" }, { cwd: "relative/dir" }, { cwd: 5 }]) {
+      expect(check({ "sessions.json": sessions([slot("a", bad)]) }).code, JSON.stringify(bad)).toBe(2);
+    }
+  });
+
+  test("a required slot missing while another named slot is present is stale (1)", () => {
+    expect(check({ "sessions.json": sessions([slot("a")]) }, { MCTL_BRIDGE_CHECK_SLOTS: "a,b" }).code).toBe(1);
   });
 
   test("a stale slot next to an unreadable one is still 2: unknown outranks stale", () => {
@@ -224,6 +242,17 @@ describe("heartbeat check: exit 0 ok / 1 stale / 2 cannot observe", () => {
     const r = run(CHECK, { ...b.env, MCTL_BRIDGE_CHECK_SLOTS: "a", MCTL_BRIDGE_CLI: hang, MCTL_BRIDGE_READING_TIMEOUT: "1" });
     expect(r.code).toBe(2);
     expect(r.out).toContain("no answer");
+  });
+
+  test("a detached grandchild that keeps stdout open cannot hold the call (stdout is a file, not a pipe)", () => {
+    const b = box({ "sessions.json": sessions([slot("a")]) });
+    const cli = path.join(b.dir, "leaky");
+    fs.writeFileSync(cli, `#!/bin/sh\n/usr/bin/python3 -I -c 'import os,time\nif os.fork()==0:\n    os.setsid(); time.sleep(40)' \ncat ${JSON.stringify(path.join(b.dir, "sessions.json"))}\n`, { mode: 0o755 });
+    const t = Date.now();
+    const r = run(CHECK, { ...b.env, MCTL_BRIDGE_CHECK_SLOTS: "a", MCTL_BRIDGE_CLI: cli });
+    expect(Date.now() - t).toBeLessThan(10_000);
+    expect(r.out).toMatch(/^OK /);
+    expect(r.code).toBe(0);
   });
 
   test("the status line never carries the raw CLI output", () => {
@@ -376,6 +405,27 @@ describe("autostart", () => {
     expect(plist).not.toMatch(/StartInterval|KeepAlive|StartCalendarInterval|WatchPaths/);
   });
 
+  test("a task queued after the first queue read is caught by the read right before the start", () => {
+    const b = box({ "sessions.json": sessions([dead("a"), slot("b")]) });
+    const cli = b.env.MCTL_BRIDGE_CLI!;
+    // `tasks` is empty the first time and shows a queued task for a from the second read on
+    fs.writeFileSync(cli, `#!/bin/sh\nD=${JSON.stringify(b.dir)}\necho "cli $*" >> $D/calls\nif [ "$1" = tasks ]; then\n  n=$(grep -c '^cli tasks' $D/calls)\n  if [ "$n" -ge 2 ]; then echo '{"ok":true,"open":[{"id":"t-1","kind":"task","state":"queued","slot":"a"}]}'; else echo '{"ok":true,"open":[]}'; fi\n  exit 0\nfi\ncat $D/sessions.json\n`, { mode: 0o755 });
+    const r = run(AUTOSTART, b.env);
+    expect(r.code).toBe(1);
+    expect(r.out).toContain("queued task(s) would be cancelled");
+    expect(starts(b)).toEqual([]);
+    expect(cliCalls(b, "tasks")).toBe(2);
+  });
+
+  test("the second queue read failing is UNKNOWN: exit 2, no start", () => {
+    const b = box({ "sessions.json": sessions([dead("a"), slot("b")]) });
+    const cli = b.env.MCTL_BRIDGE_CLI!;
+    fs.writeFileSync(cli, `#!/bin/sh\nD=${JSON.stringify(b.dir)}\necho "cli $*" >> $D/calls\nif [ "$1" = tasks ]; then\n  n=$(grep -c '^cli tasks' $D/calls)\n  [ "$n" -ge 2 ] && exit 1\n  echo '{"ok":true,"open":[]}'; exit 0\nfi\ncat $D/sessions.json\n`, { mode: 0o755 });
+    const r = run(AUTOSTART, b.env);
+    expect(r.code).toBe(2);
+    expect(starts(b)).toEqual([]);
+  });
+
   test("a start that fails is exit 1 and says so", () => {
     const b = box({ "sessions.json": sessions([dead("a"), slot("b")]) }, 1);
     const r = run(AUTOSTART, b.env);
@@ -455,6 +505,17 @@ describe("autostart", () => {
       expect(fs.statSync(logFile).mode & 0o777).toBe(0o600);
     });
 
+    test("configuration errors reach the log, and an infinite knob is exit 2 (not a traceback, exit 1)", () => {
+      const cases: Array<Record<string, string>> = [{ MCTL_BRIDGE_AUTOSTART_SLOTS: "" }, { MCTL_BRIDGE_AUTOSTART_SLOTS: "a" }, { MCTL_BRIDGE_AUTOSTART_TRIES: "inf" }, { MCTL_BRIDGE_AUTOSTART_REG_TRIES: "nan" }, { MCTL_BRIDGE_AUTOSTART_LOG_MAX: "inf" }, { MCTL_BRIDGE_STALE_S: "x" }];
+      for (const env of cases) {
+        const b = box({ "sessions.json": sessions([slot("a"), slot("b")]) });
+        const r = run(AUTOSTART, { ...b.env, ...env });
+        expect(r.code, JSON.stringify(env)).toBe(2);
+        expect(r.err).not.toContain("Traceback");
+        if (!("MCTL_BRIDGE_AUTOSTART_LOG_MAX" in env)) expect(b.log(), JSON.stringify(env)).toContain("bad configuration");
+      }
+    });
+
     test("a log that cannot be prepared is an error (exit 2), not silence", () => {
       const b = box({ "sessions.json": sessions([slot("a"), slot("b")]) });
       const asDir = path.join(b.dir, "logs", "a-directory");
@@ -481,6 +542,25 @@ describe("autostart", () => {
       expect(r.code).toBe(1);
       expect(r.out).toContain("another run is active");
       expect(b.calls()).toEqual([]);
+    });
+
+    test("a run that loses the lock creates and rotates no log file", async () => {
+      const b = box({ "sessions.json": sessions([slot("a"), slot("b")]) });
+      const lock = path.join(b.env.MCTL_BRIDGE_HOME!, "run", "slot-autostart.lock");
+      fs.mkdirSync(path.dirname(lock), { recursive: true });
+      const logFile = path.join(b.dir, "logs", "autostart.log");
+      const h = holder(lock);
+      await waitHeld(h);
+      const r = run(AUTOSTART, b.env);
+      expect(r.code).toBe(1);
+      expect(fs.existsSync(path.dirname(logFile))).toBe(false); // not even the log directory
+      fs.mkdirSync(path.dirname(logFile), { recursive: true });
+      fs.writeFileSync(logFile, "x".repeat(5000));
+      const r2 = run(AUTOSTART, { ...b.env, MCTL_BRIDGE_AUTOSTART_LOG_MAX: "1000" });
+      h.kill("SIGKILL");
+      expect(r2.code).toBe(1);
+      expect(fs.existsSync(logFile + ".1")).toBe(false); // not rotated by the loser
+      expect(fs.readFileSync(logFile, "utf8").length).toBe(5000);
     });
 
     test("a holder that died (even by SIGKILL) leaves no stale lock behind", async () => {
@@ -527,6 +607,35 @@ describe("autostart", () => {
       expect(Date.now() - t).toBeLessThan(15_000);
       expect(r.status).toBe(2);
       expect(r.stdout).not.toContain("started and registered");
+    });
+
+    test("the default deadline is the computed worst case plus a margin, and it is logged", () => {
+      const b = box({ "sessions.json": sessions([slot("a"), slot("b")]) });
+      const r = run(AUTOSTART, { ...b.env, MCTL_BRIDGE_AUTOSTART_TRIES: "10", MCTL_BRIDGE_AUTOSTART_INTERVAL_S: "5", MCTL_BRIDGE_AUTOSTART_REG_TRIES: "12", MCTL_BRIDGE_AUTOSTART_START_TIMEOUT_S: "120" });
+      const m = /run budget: deadline (\d+)s \(bridge wait up to (\d+)s/.exec(r.out);
+      expect(m).not.toBeNull();
+      const deadline = Number(m![1]), bridgeWait = Number(m![2]);
+      expect(bridgeWait).toBe(50);
+      expect(deadline).toBeGreaterThanOrEqual(bridgeWait + 2 * (120 + 12 * 5) + 30); // two slots, with margin
+      expect(r.out).not.toContain("WARNING");
+      // an explicit deadline below the worst case is allowed but warned about
+      const w = run(AUTOSTART, { ...b.env, MCTL_BRIDGE_AUTOSTART_DEADLINE_S: "100" });
+      expect(w.out).toContain("WARNING the deadline is below the worst case");
+    });
+
+    test("SIGTERM during the dialog read ends the run: the next slot is NOT processed", async () => {
+      const b = box({ "sessions.json": sessions([dead("a"), dead("b")]), "prompt.hang": "" });
+      fs.writeFileSync(b.env.MCTL_BRIDGE_SLOT_SH!, `#!/bin/sh\nD=${JSON.stringify(b.dir)}\necho "slot.sh $*" >> $D/calls\ncase "$1" in\n  status) echo absent; exit 3 ;;\n  start) exit 0 ;;\n  prompt) sleep 60 ;;\nesac\n`, { mode: 0o755 });
+      const p = spawn("/bin/sh", [AUTOSTART], { env: b.env, stdio: ["ignore", "pipe", "ignore"] });
+      let out = "";
+      p.stdout!.on("data", (d) => (out += d));
+      for (let i = 0; i < 100 && !b.calls().some((c) => c.startsWith("slot.sh prompt a")); i++) await new Promise((res) => setTimeout(res, 100));
+      expect(b.calls().some((c) => c.startsWith("slot.sh prompt a"))).toBe(true); // we are inside the dialog read
+      p.kill("SIGTERM");
+      const code = await new Promise<number | null>((res) => p.once("exit", (c) => res(c)));
+      expect(code).toBe(2);
+      expect(starts(b)).toEqual(["slot.sh start a /work/a"]); // b was never started
+      expect(out).toContain("interrupted by a signal");
     });
 
     test("SIGTERM ends the run with exit 2 after cleanup: nothing is started afterwards, the lock is free", async () => {
@@ -618,6 +727,103 @@ describe("slot.sh status and start's process check", () => {
       const st = status(d);
       fs.chmodSync(d, 0o700);
       expect([0, 3]).not.toContain(st);
+    });
+  });
+});
+
+// The start path itself: one guard held by slot.sh for the whole check-then-create, a slot count that asks
+// every other slot three-way, and a pty host that never keeps the guard open.
+describe("slot.sh start: one guard around check-then-create", () => {
+  const SLOT_SH = path.join(OPS, "slot.sh");
+  const PTY = path.join(OPS, "slot-pty.py");
+  const usable = spawnSync("sh", ["-c", "command -v zsh"]).status === 0 && fs.existsSync("/usr/bin/python3");
+
+  // A sandbox that runs the real slot.sh in the trusted-experiment mode with a fake pty host.
+  function startBox(fake: (dir: string) => string) {
+    const dir = fs.mkdtempSync(path.join(tmp, "g-"));
+    const H = path.join(dir, "H");
+    for (const d of [path.join(H, "valkey", "bin"), path.join(H, "etc"), path.join(H, "plugin"), path.join(dir, "bin"), path.join(dir, "repo")]) fs.mkdirSync(d, { recursive: true });
+    fs.writeFileSync(path.join(H, "etc", "admin.pw"), "x");
+    const stub = (f: string, body: string) => fs.writeFileSync(f, `#!/bin/sh\n${body}\n`, { mode: 0o755 });
+    stub(path.join(H, "valkey", "bin", "valkey-cli"), "exit 0");
+    stub(path.join(dir, "bin", "openssl"), "echo deadbeefdeadbeef");
+    const py = path.join(dir, "fakepython");
+    stub(py, fake(dir));
+    const env = { PATH: `${path.join(dir, "bin")}:${process.env.PATH}`, HOME: dir, MCTL_BRIDGE_HOME: H, MCTL_BRIDGE_TRUSTED_EXPERIMENT: "1", MCTL_BRIDGE_PYTHON: py, MCTL_BRIDGE_SLOT_DEPS: "0", MCTL_BRIDGE_START_READY_TRIES: "10" };
+    return { dir, H, env, repo: path.join(dir, "repo") };
+  }
+  const ptyStarts = (dir: string) => (fs.existsSync(path.join(dir, "pty")) ? fs.readFileSync(path.join(dir, "pty"), "utf8").split("\n").filter(Boolean).length : 0);
+  const startCmd = (b: { env: Record<string, string>; repo: string }, slotName = "s1", extra: Record<string, string> = {}) =>
+    new Promise<{ code: number; err: string }>((res) => {
+      const p = spawn("zsh", [SLOT_SH, "start", slotName, b.repo], { env: { ...b.env, ...extra }, stdio: ["ignore", "ignore", "pipe"] });
+      let err = "";
+      p.stderr!.on("data", (d) => (err += d));
+      p.once("exit", (c) => res({ code: c ?? -1, err }));
+    });
+
+  describe.skipIf(!usable)("guard", () => {
+    // status: 0 once the host is up (touched by `start` after a second), 3 before; other slots' dirs answer as the test says
+    const fake = (dir: string) => `D=${JSON.stringify(dir)}
+case "$3" in
+  ping) exit 1 ;;
+  status) case "$4" in */slots/x) exit $(cat $D/x.rc 2>/dev/null || echo 3) ;; esac
+          [ -e $D/up ] && exit 0; exit 3 ;;
+  start) echo x >> $D/pty; sleep 1; touch $D/up; exit 0 ;;
+esac
+exit 1`;
+
+    test("two parallel starts of one slot: exactly one reaches the pty host, the other refuses", async () => {
+      const b = startBox(fake);
+      const [r1, r2] = await Promise.all([startCmd(b), startCmd(b)]);
+      expect(ptyStarts(b.dir)).toBe(1);
+      expect([r1.code, r2.code].sort()).toEqual([0, 1]);
+      expect(r1.err + r2.err).toContain("already running");
+    });
+
+    test("the slot count asks the other slots three-way: UNKNOWN refuses, absent allows, running counts", async () => {
+      const b = startBox(fake);
+      fs.writeFileSync(path.join(b.H, "etc", "slot-x.pw"), "pw");
+      fs.writeFileSync(path.join(b.dir, "x.rc"), "1");
+      const unknown = await startCmd(b);
+      expect(unknown.code).toBe(1);
+      expect(unknown.err).toContain("cannot tell whether slot x is running");
+      expect(ptyStarts(b.dir)).toBe(0);
+      fs.writeFileSync(path.join(b.dir, "x.rc"), "0");
+      const full = await startCmd(b, "s1", { MCTL_BRIDGE_MAX_SLOTS: "1" });
+      expect(full.code).toBe(1);
+      expect(full.err).toContain("already 1 slots running");
+      expect(ptyStarts(b.dir)).toBe(0);
+      fs.writeFileSync(path.join(b.dir, "x.rc"), "3");
+      const ok = await startCmd(b);
+      expect(ok.code).toBe(0);
+      expect(ptyStarts(b.dir)).toBe(1);
+    });
+
+    test("a pty host that never answers fails the start (the guard is held until it does or it fails)", async () => {
+      const b = startBox((dir) => `D=${JSON.stringify(dir)}\ncase "$3" in\n  status) exit 3 ;;\n  start) echo x >> $D/pty; exit 0 ;;\nesac\nexit 1`);
+      const r = await startCmd(b);
+      expect(r.code).toBe(1);
+      expect(r.err).toContain("pty host did not come up");
+    });
+  });
+
+  describe.skipIf(!usable)("the pty host does not keep the start lock open", () => {
+    test("after slot-pty start returns and the starter closes its fd, the lock is free", () => {
+      const d = fs.mkdtempSync(path.join(tmp, "k-"));
+      const code = `import fcntl,os,subprocess,sys,time
+lock=os.open(sys.argv[2],os.O_RDWR|os.O_CREAT,0o600)
+fcntl.flock(lock,fcntl.LOCK_EX); os.set_inheritable(lock,True)
+env=dict(os.environ,MCTL_BRIDGE_START_LOCK_FD=str(lock))
+subprocess.run(["/usr/bin/python3","-I",sys.argv[1],"start",sys.argv[3],"/bin/sleep","30"],env=env,close_fds=False,check=True)
+os.close(lock); time.sleep(1)
+other=os.open(sys.argv[2],os.O_RDWR)
+try:
+    fcntl.flock(other,fcntl.LOCK_EX|fcntl.LOCK_NB); print("free")
+except OSError:
+    print("held")
+subprocess.run(["/usr/bin/python3","-I",sys.argv[1],"stop",sys.argv[3]])`;
+      const r = spawnSync("/usr/bin/python3", ["-I", "-c", code, PTY, path.join(d, "lock"), d], { encoding: "utf8", timeout: 30_000 });
+      expect(r.stdout.trim()).toBe("free");
     });
   });
 });

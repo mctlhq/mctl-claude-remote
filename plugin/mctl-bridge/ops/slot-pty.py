@@ -344,6 +344,13 @@ def main():
         for n in (0, 1, 2):
             os.close(n)
         os.open(os.devnull, os.O_RDWR); os.dup2(0, 1); os.dup2(0, 2)
+        # slot.sh start holds an exclusive start lock on an inherited fd while it checks and creates
+        # this host; the host (and the claude it runs) must never keep it open.
+        lockfd = os.environ.pop("MCTL_BRIDGE_START_LOCK_FD", "")
+        os.environ.pop("MCTL_BRIDGE_START_LOCKED", None)
+        if lockfd.isdigit():
+            try: os.close(int(lockfd))
+            except OSError: pass
         serve(d, argv)
     elif cmd == "ping":
         try: sys.exit(0 if call(sys.argv[2], b"P") == b"alive" else 1)

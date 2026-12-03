@@ -11,14 +11,17 @@ classify  one line per wanted slot, "<slot> <state> <detail>", for ops/slot-auto
 
 The slots to check are named (--slots or MCTL_BRIDGE_CHECK_SLOTS) and are the only ones that count:
 other registry entries (an adapter test, a scratch slot) are validated but neither make the result
-OK nor stale. No slots named is "cannot observe", not "nothing to check".
+OK nor stale. No slots named is "cannot observe", not "nothing to check". A named entry must look like
+a real registration (uuid, epoch, an absolute cwd that is not a temp directory), else exit 2; a registry
+that holds none of the named slots is also exit 2. A named slot missing while another named slot is
+present is STALE (1).
 
 Slot states: live (registered and a heartbeat no older than --stale-s), dead (not registered or
 heartbeat stale, nothing in flight), hold (not proven live but the registry still shows an
 in-flight task: nothing may be restarted over it), absent (no record of the slot at all).
 
 "Could not observe" is never "observed healthy": a failed or timed-out CLI call, stdout that is not
-exactly ONE JSON document, ok != true, an empty slot list, a missing, null or mistyped field
+exactly ONE JSON document (a duplicate key included), ok != true, an empty slot list, a missing, null or mistyped field
 (`inflight` included), a negative age beyond clock-skew tolerance, a number that is not finite or
 does not fit a float, and any unexpected error all end as UNKNOWN / exit 2. One bad record makes
 the whole read a failure: a partial read is not a shorter list.
@@ -30,6 +33,7 @@ import re
 import signal
 import subprocess
 import sys
+import tempfile
 
 NAME = re.compile(r"^[a-z0-9][a-z0-9-]{0,30}$")
 SKEW_MS = 5000  # a heartbeat "from the future" by less than this is clock skew between hosts, not an error
@@ -39,23 +43,33 @@ class Unknown(Exception):
     pass
 
 
+MAX_OUT = 1 << 20
+
+
 def run_cmd(cmd, timeout, env=None):
-    """Run cmd in its own process group; on timeout (or any interruption) kill the whole group.
-    Returns (returncode, stdout). Raises Unknown on timeout or when it cannot be run."""
-    try:
-        p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL,
-                             text=True, start_new_session=True, env=env)
-    except OSError as e:
-        raise Unknown("cannot run %s (%s)" % (os.path.basename(cmd[0]), e.__class__.__name__))
-    try:
-        out, _ = p.communicate(timeout=max(timeout, 0.1))
-    except subprocess.TimeoutExpired:
-        _kill(p)
-        raise Unknown("no answer from %s within %ss" % (os.path.basename(cmd[0]), int(timeout)))
-    except BaseException:
-        _kill(p)
-        raise
-    return p.returncode, out
+    """Run cmd in its own process group with stdout going to a temp FILE, not a pipe: a detached
+    grandchild that keeps stdout open can then never hold this call past `timeout` (plus a fixed 2 s
+    grace to reap the child itself). On timeout, or any interruption (a signal), the group is killed.
+    Returns (returncode, stdout text). Raises Unknown on timeout, oversize output or a cannot-run."""
+    with tempfile.TemporaryFile() as out:
+        try:
+            p = subprocess.Popen(cmd, stdout=out, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL,
+                                 start_new_session=True, env=env)
+        except OSError as e:
+            raise Unknown("cannot run %s (%s)" % (os.path.basename(cmd[0]), e.__class__.__name__))
+        try:
+            p.wait(timeout=max(timeout, 0.1))
+        except subprocess.TimeoutExpired:
+            _kill(p)
+            raise Unknown("no answer from %s within %ss" % (os.path.basename(cmd[0]), int(timeout)))
+        except BaseException:  # a signal, the deadline: never leave the child behind
+            _kill(p)
+            raise
+        out.seek(0)
+        data = out.read(MAX_OUT + 1)
+    if len(data) > MAX_OUT:
+        raise Unknown("output of %s is too large" % os.path.basename(cmd[0]))
+    return p.returncode, data.decode("utf-8", "replace")
 
 
 def _kill(p):
@@ -64,13 +78,24 @@ def _kill(p):
     except OSError:
         pass
     try:
-        p.communicate(timeout=5)
+        p.wait(timeout=2)
     except Exception:
         pass
 
 
 def _no_constant(name):
     raise ValueError("non-finite JSON constant")
+
+
+def _unique_pairs(pairs):
+    """object_pairs_hook: a key that appears twice in one object is ambiguous (which value counts?),
+    so it is a failed read, never "the last one wins"."""
+    d = {}
+    for k, v in pairs:
+        if k in d:
+            raise ValueError("duplicate key")
+        d[k] = v
+    return d
 
 
 def read_reply(cli, sub, timeout):
@@ -81,9 +106,9 @@ def read_reply(cli, sub, timeout):
     if not out.strip():
         raise Unknown("empty output from the bridge CLI")
     try:
-        d = json.loads(out, parse_constant=_no_constant)
+        d = json.loads(out, parse_constant=_no_constant, object_pairs_hook=_unique_pairs)
     except (ValueError, RecursionError):
-        raise Unknown("output of the bridge CLI is not exactly one JSON document")
+        raise Unknown("output of the bridge CLI is not exactly one JSON document (or has a duplicate key)")
     if not isinstance(d, dict) or d.get("ok") is not True:
         raise Unknown("bridge CLI did not answer ok")
     return d
@@ -150,12 +175,34 @@ def parse_slot(e):
     return name, e["live"], age, inflight
 
 
-def classify(slots, stale_ms):
+TEMP_DIRS = ("/tmp", "/private/tmp", "/var/tmp", "/private/var/tmp", "/var/folders", "/private/var/folders")
+
+
+def prove(name, e):
+    """A NAMED slot must look like a registration made by a real slot: bridge.lua `register` writes
+    uuid, epoch (a counter) and the adapter's cwd. A slot's cwd is its repository checkout, never a
+    temp directory: leftover adapter-test entries (cwd /tmp) share the registry and the naming rule
+    with real slots, and this is the only thing that tells them apart. It is a heuristic, not a proof:
+    the registry has no field that says "this is a real slot"."""
+    uuid, epoch, cwd = e.get("uuid"), e.get("epoch"), e.get("cwd")
+    if not (isinstance(uuid, str) and uuid and isinstance(epoch, str) and epoch.isdigit() and isinstance(cwd, str) and cwd.startswith("/")):
+        raise Unknown("slot %s: the entry lacks a registration's uuid, epoch or absolute cwd" % name)
+    norm = os.path.normpath(cwd)
+    if any(norm == t or norm.startswith(t + "/") for t in TEMP_DIRS):
+        raise Unknown("slot %s: the entry's cwd is a temp directory, so it is not a real slot registration" % name)
+
+
+def classify(slots, stale_ms, named=None):
+    """named: the slots the caller cares about. Their entries must pass prove(), and at least one of
+    them must be in the registry at all (a registry of only other entries is "cannot observe": it
+    cannot tell a dead bridge from a wrong name). None: no such checks."""
     out = {}
     for e in slots:
         name, live, age, inflight = parse_slot(e)
         if name in out:
             raise Unknown("slot %s listed twice" % name)
+        if named is not None and name in named:
+            prove(name, e)
         if live and age is not None and age <= stale_ms:
             state = "live"
         elif inflight:
@@ -163,6 +210,8 @@ def classify(slots, stale_ms):
         else:
             state = "dead"
         out[name] = (state, live, age, inflight)
+    if named is not None and not any(n in out for n in named):
+        raise Unknown("none of the named slots is in the registry (only other entries)")
     return out
 
 
@@ -205,7 +254,7 @@ def main(argv):
     try:
         o = args(argv[1:])
         slots = read_sessions(o["cli"], o["timeout"])
-        known = classify(slots, o["stale_s"] * 1000)
+        known = classify(slots, o["stale_s"] * 1000, set(o["slots"]))
     except Unknown as e:
         print("UNKNOWN %s" % e)
         return 2
