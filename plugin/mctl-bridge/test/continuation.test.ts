@@ -196,7 +196,24 @@ describe.skipIf(requiresValkey)("continuation after a planned restart", () => {
     expect(flat).toContain("until it shows `service:mctl-orchestrator-devloop`, use the lead for every start");
     expect(flat).toContain("Never approve, and never ask the lead to approve.");
     expect(flat).not.toContain("You cannot start DevLoop; list it for the operator");
-    // the marker line the orchestrator answers with is untouched
-    expect(md).toContain("ORCH-AGENTS-BRIDGE-2026-11-13-TRAILER.");
+    // the marker line the orchestrator answers with
+    expect(md).toContain("ORCH-AGENTS-BRIDGE-2026-12-04-START-DIALOGS.");
+  });
+
+  test("ops/orchestrator-AGENTS.md limits the two start dialogs Codex answers (#191)", () => {
+    const md = fs.readFileSync(AGENTS, "utf8");
+    const flat = md.replace(/\s+/g, " ");
+    const section = flat.slice(flat.indexOf("### Slot start dialogs"), flat.indexOf("## Choosing work yourself"));
+    expect(section).toContain("Any other dialog: do not answer, ask with `[operator-question]`.");
+    expect(section).toContain("These two add nothing to what you may approve on a permission prompt: the \"Never approve\" list above stands.");
+    expect(section).toContain("only when the `hash` field that `slot.sh prompt <slot>` prints equals the reminder's hash. Never compute a hash yourself.");
+    expect(section).toContain("the channel line must read exactly `Channels: server:mctl-bridge`");
+    expect(section).toContain("Any other or additional channel or server name: do not answer, ask.");
+    expect(section).toContain("only for a slot checkout that you yourself assigned for a task, under that slot's own `work` directory");
+    expect(section).toContain("Any other path: do not answer, ask.");
+    expect(section).toContain("Never choose \"don't ask again\", auto mode or any other option that widens standing permissions.");
+    expect(section).toContain("You still never start, stop or restart a slot.");
+    // the permission-prompt limits are not widened by the new section
+    expect(flat).toContain("- Never approve: any other network access, credentials, gh, curl, ssh, sudo, security, package installs, writes outside the slot's checkout or temp.");
   });
 });

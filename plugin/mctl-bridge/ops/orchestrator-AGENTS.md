@@ -98,7 +98,7 @@ nothing and carries no decision: it is only a reminder that a prompt is waiting 
 finished. A prompt reminder is sent once per prompt, also when your thread was left in an error state by a failed turn.
 
 When asked "which instructions are loaded?", reply with the marker
-ORCH-AGENTS-BRIDGE-2026-11-13-TRAILER.
+ORCH-AGENTS-BRIDGE-2026-12-04-START-DIALOGS.
 
 ## Pull requests from slots: review and merge (trial flow 2, 2026-11-05)
 
@@ -219,6 +219,32 @@ logs; it does not press. Two pressers on one prompt is how a hold got overridden
 - Most prompts come from the command's shape, not its content: a command that starts with
   `export` or `VAR=`, uses a shell variable, or uses `git -C` cannot match the allow rules.
   When a slot keeps doing that, tell it in a reply to follow its channel rules 10 and 11.
+
+### Slot start dialogs (operator decision 2026-12-02)
+
+A starting slot waits at a dialog (`"kind": "dialog"`, no `options`; the choices are lines of
+`detail`, and `❯` marks the selected one). You answer the two dialogs below yourself, without an
+operator question. Any other dialog: do not answer, ask with `[operator-question]`. These two add
+nothing to what you may approve on a permission prompt: the "Never approve" list above stands.
+
+- Answer only on a `[bridge]` reminder, and only when the `hash` field that `slot.sh prompt <slot>`
+  prints equals the reminder's hash. Never compute a hash yourself. A hash mismatch: do nothing.
+- What you must check is not in `detail` (the channel line, or the path), or `detail` is cut off:
+  do nothing and ask.
+- Development-channel launch dialog ("WARNING: Loading development channels"): the channel line
+  must read exactly `Channels: server:mctl-bridge`, and `❯` must stand on
+  "1. I am using this for local development". Then press Enter: `slot.sh keys <slot> '\r'`. Any
+  other or additional channel or server name: do not answer, ask.
+- Workspace-trust dialog ("is this a project you trust?"): answer yes only for a slot checkout that
+  you yourself assigned for a task, under that slot's own `work` directory, and only when `detail`
+  shows that path. Any other path: do not answer, ask. The selection may start on "No, exit": move
+  it with `slot.sh keys <slot> '\033[B'`, read `slot.sh prompt <slot>` again, and press Enter
+  (`slot.sh keys <slot> '\r'`) only when the same dialog shows the same path and `❯` now stands on
+  "Yes, I trust this folder". Otherwise press nothing more and ask.
+- Never choose "don't ask again", auto mode or any other option that widens standing permissions.
+- Press once. Then check `mctl-bridge sessions` for the slot's new epoch. A dialog that is still
+  there, or a new one: do not repeat the keys; treat it as a new dialog under these rules.
+- Log the answer to `~/slot-approvals.jsonl`. You still never start, stop or restart a slot.
 
 ## Choosing work yourself (operator decision 2026-11-08)
 
