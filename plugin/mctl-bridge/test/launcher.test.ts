@@ -35,7 +35,7 @@ function setup(homeName = `home ${NASTY}`) {
   stub(path.join(H, "valkey", "bin", "valkey-cli"), "exit 0");
   stub(path.join(bin, "openssl"), "echo deadbeefdeadbeef");
   // the pty host is not started in tests: record how it was asked to start
-  stub(path.join(bin, "fakepython"), `[ "$3" = ping ] && exit 1\nfor a in "$@"; do printf '%s\\n' "$a"; done > "${record}/screen"`);
+  stub(path.join(bin, "fakepython"), `[ "$3" = ping ] && exit 1\nif [ "$3" = status ]; then [ -e "${record}/pending" ] && { rm "${record}/pending"; exit 0; }; exit 3; fi\ntouch "${record}/pending"\nfor a in "$@"; do printf '%s\\n' "$a"; done > "${record}/screen"`);
   // claude: one argv per line is ambiguous for odd args, so write NUL-separated.
   stub(path.join(home, ".local", "bin", "claude"), `pwd -P > "${record}/cwd"\nprintf '%s\\0' "$@" > "${record}/argv"`);
   fs.writeFileSync(path.join(H, "plugin", "hooks", "state.py"), `import pathlib\npathlib.Path(${JSON.stringify(path.join(record, "hook"))}).write_text("ran")\n`);
