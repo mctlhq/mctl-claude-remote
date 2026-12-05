@@ -1,0 +1,219 @@
+{
+  "note": "Synthetic offline scenarios for the spike mctl-claude-remote#194. No real principal, tenant, session or work item.",
+  "world": {
+    "principals": [
+      { "id": "u1", "tenants": { "t1": "developer" }, "tokenValid": true },
+      { "id": "u2", "tenants": { "t1": "developer" }, "tokenValid": true },
+      { "id": "u3", "tenants": { "t2": "developer" }, "tokenValid": true }
+    ],
+    "items": [
+      { "id": "wi_alpha", "tenant": "t1", "owner": "u1", "visibility": "tenant", "stateVersion": 1 },
+      { "id": "wi_beta", "tenant": "t1", "owner": "u1", "visibility": "tenant", "stateVersion": 1 }
+    ],
+    "bindings": [
+      { "id": "sb_1", "workItemId": "wi_alpha", "owner": "u1", "hostKind": "claude_code", "externalId": "mock-session-one", "preferred": true, "expiresAt": 10000000, "revoked": false },
+      { "id": "sb_2", "workItemId": "wi_beta", "owner": "u1", "hostKind": "claude_code", "externalId": "mock-session-one", "preferred": true, "expiresAt": 10000000, "revoked": false }
+    ],
+    "sessions": [
+      { "hostKind": "claude_code", "externalId": "mock-session-one", "owner": "u1", "online": true, "busy": false, "epoch": 1 }
+    ]
+  },
+  "scenarios": [
+    {
+      "name": "one authorized event: one attempt, then acknowledged",
+      "steps": [["change", "e1", "wi_alpha"], ["pump"], ["ack", "e1", "mock-session-one", 1], ["pump"]],
+      "sends": 1,
+      "events": { "e1": ["acknowledged", ""] }
+    },
+    {
+      "name": "accepted but not published delivers nothing",
+      "steps": [["accept", "e1", "wi_alpha"], ["pump"]],
+      "sends": 0,
+      "events": {}
+    },
+    {
+      "name": "duplicate stream entries before and after delivery",
+      "steps": [["change", "e1", "wi_alpha"], ["publish", "e1"], ["pump"], ["ack", "e1", "mock-session-one", 1], ["publish", "e1"], ["pump"]],
+      "sends": 1,
+      "events": { "e1": ["acknowledged", ""] },
+      "audit": ["deduped:replayed"]
+    },
+    {
+      "name": "the same version under a new event id is not attempted again",
+      "steps": [["change", "e1", "wi_alpha"], ["pump"], ["ack", "e1", "mock-session-one", 1], ["forge", "e1b", "wi_alpha", 2], ["pump"]],
+      "sends": 1,
+      "events": { "e1b": ["refused", "version_already_attempted"] }
+    },
+    {
+      "name": "a reused event id with another version is a conflict",
+      "steps": [["change", "e1", "wi_alpha"], ["pump"], ["forge", "e1", "wi_alpha", 9], ["pump"]],
+      "sends": 1,
+      "events": { "e1": ["delivered", ""] },
+      "audit": ["deduped:event_id_conflict"]
+    },
+    {
+      "name": "two simultaneous changes of one item: the older is stale",
+      "steps": [["change", "e1", "wi_alpha"], ["change", "e2", "wi_alpha"], ["pump"]],
+      "sends": 1,
+      "events": { "e1": ["refused", "stale"], "e2": ["delivered", ""] }
+    },
+    {
+      "name": "two simultaneous items for one session are serialized",
+      "steps": [["change", "e1", "wi_alpha"], ["change", "e2", "wi_beta"], ["pump"], ["expectSends", 1], ["ack", "e1", "mock-session-one", 1], ["advance", 1000], ["pump"]],
+      "sends": 2,
+      "events": { "e1": ["acknowledged", ""], "e2": ["delivered", ""] },
+      "audit": ["waiting:session_inflight"]
+    },
+    {
+      "name": "a busy session is not written to",
+      "steps": [["busy", true], ["change", "e1", "wi_alpha"], ["pump"], ["expectSends", 0], ["busy", false], ["advance", 1000], ["pump"]],
+      "sends": 1,
+      "events": { "e1": ["delivered", ""] }
+    },
+    {
+      "name": "offline then reconnect: one attempt",
+      "steps": [["online", false], ["change", "e1", "wi_alpha"], ["pump"], ["advance", 1000], ["pump"], ["online", true], ["advance", 1000], ["pump"], ["advance", 1000], ["pump"]],
+      "sends": 1,
+      "events": { "e1": ["delivered", ""] }
+    },
+    {
+      "name": "offline while the item moves on: only the current version arrives",
+      "steps": [["online", false], ["change", "e1", "wi_alpha"], ["pump"], ["change", "e2", "wi_alpha"], ["online", true], ["advance", 1000], ["pump"]],
+      "sends": 1,
+      "events": { "e1": ["refused", "stale"], "e2": ["delivered", ""] }
+    },
+    {
+      "name": "offline past the pending deadline",
+      "steps": [["online", false], ["change", "e1", "wi_alpha"], ["pump"], ["advance", 600000], ["online", true], ["pump"]],
+      "sends": 0,
+      "events": { "e1": ["expired", "pending_ttl:offline"] }
+    },
+    {
+      "name": "binding revoked while offline",
+      "steps": [["online", false], ["change", "e1", "wi_alpha"], ["pump"], ["revoke", "sb_1"], ["online", true], ["advance", 1000], ["pump"]],
+      "sends": 0,
+      "events": { "e1": ["refused", "binding_revoked"] }
+    },
+    {
+      "name": "expired binding",
+      "steps": [["expireBinding", "sb_1"], ["change", "e1", "wi_alpha"], ["pump"]],
+      "sends": 0,
+      "events": { "e1": ["refused", "binding_expired"] }
+    },
+    {
+      "name": "live bindings but none preferred",
+      "steps": [["unprefer", "sb_1"], ["change", "e1", "wi_alpha"], ["pump"]],
+      "sends": 0,
+      "events": { "e1": ["refused", "binding_no_preferred"] }
+    },
+    {
+      "name": "revoked token",
+      "steps": [["revokeToken", "u1"], ["change", "e1", "wi_alpha"], ["pump"]],
+      "sends": 0,
+      "events": { "e1": ["refused", "unauthenticated"] }
+    },
+    {
+      "name": "another user of the same tenant sees no binding of the owner",
+      "consumer": "u2",
+      "steps": [["change", "e1", "wi_alpha"], ["pump"]],
+      "sends": 0,
+      "events": { "e1": ["refused", "binding_none"] }
+    },
+    {
+      "name": "user of another tenant",
+      "consumer": "u3",
+      "steps": [["change", "e1", "wi_alpha"], ["pump"]],
+      "sends": 0,
+      "events": { "e1": ["refused", "not_visible"] }
+    },
+    {
+      "name": "a session id bound by someone else is refused on a shared host",
+      "consumer": "u2",
+      "steps": [["bind", "sb_9", "wi_alpha", "u2", "mock-session-one"], ["change", "e1", "wi_alpha"], ["pump"]],
+      "sends": 0,
+      "events": { "e1": ["refused", "foreign_session"] }
+    },
+    {
+      "name": "two live sessions claim the bound id",
+      "steps": [["cloneSession"], ["change", "e1", "wi_alpha"], ["pump"]],
+      "sends": 0,
+      "events": { "e1": ["refused", "ambiguous_destination"] }
+    },
+    {
+      "name": "rotated session (/clear): the new context is not a substitute",
+      "steps": [["rotate", "mock-session-two"], ["change", "e1", "wi_alpha"], ["pump"], ["advance", 600000], ["pump"]],
+      "sends": 0,
+      "events": { "e1": ["expired", "pending_ttl:offline"] }
+    },
+    {
+      "name": "lookup timeouts, then recovery",
+      "steps": [["timeouts", 2], ["change", "e1", "wi_alpha"], ["pump"], ["advance", 1000], ["pump"], ["advance", 1000], ["pump"]],
+      "sends": 1,
+      "events": { "e1": ["delivered", ""] }
+    },
+    {
+      "name": "lookup retries are bounded",
+      "steps": [["timeouts", 50], ["change", "e1", "wi_alpha"], ["pump"], ["advance", 1000], ["pump"], ["advance", 1000], ["pump"], ["timeouts", 0], ["advance", 1000], ["pump"]],
+      "sends": 0,
+      "events": { "e1": ["expired", "lookup_exhausted:state_timeout"] }
+    },
+    {
+      "name": "an event ahead of the readable state is never delivered",
+      "steps": [["forge", "e1", "wi_alpha", 99], ["pump"], ["advance", 1000], ["pump"], ["advance", 1000], ["pump"]],
+      "sends": 0,
+      "events": { "e1": ["expired", "lookup_exhausted:state_behind"] }
+    },
+    {
+      "name": "send timeout is unknown and never resent",
+      "steps": [["script", "timeout"], ["change", "e1", "wi_alpha"], ["pump"], ["publish", "e1"], ["advance", 5000], ["pump"]],
+      "sends": 1,
+      "events": { "e1": ["delivery_unknown", "send_timeout"] }
+    },
+    {
+      "name": "a definite adapter refusal still uses up the one attempt",
+      "steps": [["script", "not_sent"], ["change", "e1", "wi_alpha"], ["pump"], ["advance", 5000], ["pump"]],
+      "sends": 0,
+      "events": { "e1": ["refused", "adapter_refused"] }
+    },
+    {
+      "name": "missing ack is unknown and a late ack changes nothing",
+      "steps": [["change", "e1", "wi_alpha"], ["pump"], ["advance", 120000], ["pump"], ["ack", "e1", "mock-session-one", 1]],
+      "sends": 1,
+      "events": { "e1": ["delivery_unknown", "ack_timeout"] },
+      "audit": ["late_ack:state_delivery_unknown"]
+    },
+    {
+      "name": "an ack from a later epoch is not an acknowledgement",
+      "steps": [["change", "e1", "wi_alpha"], ["pump"], ["ack", "e1", "mock-session-one", 2]],
+      "sends": 1,
+      "events": { "e1": ["delivered", ""] },
+      "audit": ["late_ack:not_addressee"]
+    },
+    {
+      "name": "crash after the write: unknown, not resent",
+      "steps": [["script", "crash_after_write"], ["change", "e1", "wi_alpha"], ["pumpCrash"], ["restart"], ["publish", "e1"], ["advance", 1000], ["pump"]],
+      "sends": 1,
+      "events": { "e1": ["delivery_unknown", "crash_after_intent"] }
+    },
+    {
+      "name": "crash before the write: the event is lost visibly, not retried",
+      "steps": [["script", "crash_before_write"], ["change", "e1", "wi_alpha"], ["pumpCrash"], ["restart"], ["publish", "e1"], ["advance", 1000], ["pump"]],
+      "sends": 0,
+      "events": { "e1": ["delivery_unknown", "crash_after_intent"] }
+    },
+    {
+      "name": "ChatGPT web has no adapter: notify only",
+      "hostKind": "chatgpt_web",
+      "steps": [["change", "e1", "wi_alpha"], ["pump"]],
+      "sends": 0,
+      "events": { "e1": ["notify_only", "host_without_adapter"] }
+    },
+    {
+      "name": "an event that names a destination is rejected",
+      "steps": [["smuggle", "e1", "wi_alpha"], ["pump"]],
+      "sends": 0,
+      "events": {},
+      "audit": ["rejected:invalid_event"]
+    }
+  ]
+}
