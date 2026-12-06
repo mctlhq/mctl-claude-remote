@@ -151,6 +151,27 @@ describe("spike #194 properties", () => {
     expect(w.host.sent.length).toBe(0);
   });
 
+  test("another principal's session with the same id does not share the in-flight slot or the budget", () => {
+    const w = world();
+    const one = w.router();
+    const theirs = new MockHost();
+    theirs.sessions.push({ ...w.host.sessions[0]!, owner: "u2" });
+    const two = new Router({ ...DEFAULTS, principal: "u2", hostKind: "claude_code" }, w.dir, theirs, w.ledger);
+    w.dir.bindings.push({ ...w.dir.bindings[0]!, id: "sb_u2", owner: "u2" });
+    const { raw } = start(w);
+    one.ingest(raw, 0);
+    two.ingest(raw, 0);
+    const a = one.evaluate("u1|claude_code|e1", 0)!;
+    expect(one.commit(a, 0)).toBe(true);
+    const b = two.evaluate("u2|claude_code|e1", 0)!;
+    expect(two.commit(b, 0)).toBe(true);
+    one.dispatch(a, 0);
+    two.dispatch(b, 0);
+    expect([w.host.sent.length, theirs.sent.length]).toEqual([1, 1]);
+    expect(two.ack("e1", b.externalId, b.epoch, 0)).toBe(true);
+    expect(one.ack("e1", a.externalId, a.epoch, 0)).toBe(true);
+  });
+
   test("tick and recover leave records of another principal or host kind alone", () => {
     const w = world();
     const r = w.router();

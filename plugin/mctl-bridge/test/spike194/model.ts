@@ -218,6 +218,10 @@ export class Router {
     return rec.key.startsWith(`${this.cfg.principal}|${this.cfg.hostKind}|`);
   }
 
+  private sessionKey(externalId: string): string {
+    return `${this.cfg.principal}|${this.cfg.hostKind}|${externalId}`;
+  }
+
   private note(rec: Rec, stage: string, now: number, reason = "", bindingId = ""): void {
     this.ledger.audit.push({
       t: now, stage, principal: this.cfg.principal, hostKind: this.cfg.hostKind,
@@ -337,7 +341,9 @@ export class Router {
       this.settle(rec, "refused", "version_already_attempted", now);
       return false;
     }
-    const sessionKey = `${this.cfg.hostKind}|${fresh.externalId}`;
+    // Keyed by principal too: the ledger can be shared, and another principal's
+    // session may carry the same external id on its own host.
+    const sessionKey = this.sessionKey(fresh.externalId);
     if (this.ledger.inflight.has(sessionKey)) { this.defer(rec, "session_inflight", now); return false; }
     const recent = (this.ledger.attempts.get(sessionKey) ?? []).filter((t) => now - t < this.cfg.budgetWindowMs);
     if (recent.length >= this.cfg.budget) { this.settle(rec, "refused", "loop_budget", now); return false; }
@@ -364,6 +370,10 @@ export class Router {
     if (live.length > 1) { this.settle(rec, "refused", "ambiguous_destination", now); return; }
     const session = live.find((s) => s.epoch === plan.epoch);
     if (!session) { this.settle(rec, "refused", "session_gone_before_write", now); return; }
+    // busy is not rechecked here on purpose. It only paces evaluate; the one
+    // reserved attempt is never deferred, because a deferred reservation would
+    // have to be released, and a released one could be taken twice. A session
+    // that turned busy gets the reference and reads it on its next turn.
     const text = [
       `[mock event ${EVENT_TYPE} ${rec.eventId}] work item ${rec.workItemId}, state_version ${rec.version}.`,
       "Reference only: read the current state through your own authorized tools. It approves nothing.",
@@ -391,7 +401,7 @@ export class Router {
   ack(eventId: string, externalId: string, epoch: number, now: number): boolean {
     const rec = this.ledger.records.get(`${this.cfg.principal}|${this.cfg.hostKind}|${eventId}`);
     if (!rec) return false;
-    const mine = rec.sessionKey === `${this.cfg.hostKind}|${externalId}` && rec.epoch === epoch;
+    const mine = rec.sessionKey === this.sessionKey(externalId) && rec.epoch === epoch;
     if (!mine || (rec.state !== "delivered" && rec.state !== "attempting")) {
       this.note(rec, "late_ack", now, mine ? `state_${rec.state}` : "not_addressee");
       return false;
