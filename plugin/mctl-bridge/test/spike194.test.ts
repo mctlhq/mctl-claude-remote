@@ -108,6 +108,68 @@ describe("spike #194 properties", () => {
     expect(w.host.sent.length).toBe(1);
   });
 
+  test("a worker whose commit failed cannot write, even before the winner does", () => {
+    const w = world();
+    const one = w.router();
+    const two = w.router();
+    const { raw, key } = start(w);
+    one.ingest(raw, 0);
+    const a = one.evaluate(key, 0)!;
+    const b = two.evaluate(key, 0)!;
+    expect([one.commit(a, 0), two.commit(b, 0)]).toEqual([true, false]);
+    two.dispatch(b, 0);
+    expect(w.host.sent.length).toBe(0);
+    one.dispatch(a, 0);
+    expect(w.host.sent.length).toBe(1);
+  });
+
+  test("a foreign session that appears between reserve and write gets nothing", () => {
+    const w = world();
+    const r = w.router();
+    const { raw, key } = start(w);
+    r.ingest(raw, 0);
+    const plan = r.evaluate(key, 0)!;
+    expect(r.commit(plan, 0)).toBe(true);
+    const own = w.host.sessions[0]!;
+    own.online = false;
+    w.host.sessions.push({ ...own, owner: "u2", online: true });
+    r.dispatch(plan, 0);
+    expect(w.ledger.records.get(key)!.reason).toBe("foreign_session");
+    expect(w.host.sent.length).toBe(0);
+  });
+
+  test("a second own session that appears between reserve and write is ambiguous", () => {
+    const w = world();
+    const r = w.router();
+    const { raw, key } = start(w);
+    r.ingest(raw, 0);
+    const plan = r.evaluate(key, 0)!;
+    expect(r.commit(plan, 0)).toBe(true);
+    w.host.sessions.push({ ...w.host.sessions[0]! });
+    r.dispatch(plan, 0);
+    expect(w.ledger.records.get(key)!.reason).toBe("ambiguous_destination");
+    expect(w.host.sent.length).toBe(0);
+  });
+
+  test("tick and recover leave records of another principal or host kind alone", () => {
+    const w = world();
+    const r = w.router();
+    const { raw, key } = start(w);
+    r.ingest(raw, 0);
+    r.pump(0);
+    expect(w.ledger.records.get(key)!.state).toBe("delivered");
+    const other = { ...w.ledger.records.get(key)!, key: "u2|claude_code|x1", eventId: "x1" };
+    const attempting = { ...other, key: "u1|codex_app_server|x2", eventId: "x2", state: "attempting" as const };
+    w.ledger.records.set(other.key, other);
+    w.ledger.records.set(attempting.key, attempting);
+    const before = w.ledger.audit.length;
+    r.tick(DEFAULTS.ackTimeoutMs);
+    r.recover(DEFAULTS.ackTimeoutMs);
+    expect(w.ledger.records.get(key)!.reason).toBe("ack_timeout");
+    expect([other.state, attempting.state]).toEqual(["delivered", "attempting"]);
+    expect(w.ledger.audit.slice(before).map((a) => a.eventId)).toEqual(["e1"]);
+  });
+
   test("a revoke between planning and reserving stops the attempt", () => {
     const w = world();
     const r = w.router();

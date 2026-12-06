@@ -198,6 +198,12 @@ export class Router {
   private readonly dir: MockDirectory;
   private readonly host: MockHost;
   readonly ledger: Ledger;
+  /**
+   * Reservations this instance made and has not used yet. A plan whose commit
+   * failed, or one reserved by another worker on the same ledger, is not here,
+   * so dispatch cannot act on it whatever order the calls come in.
+   */
+  private readonly reserved = new Set<string>();
 
   constructor(cfg: Config, dir: MockDirectory, host: MockHost, ledger: Ledger) {
     if (!cfg.principal || !cfg.hostKind) throw new Error("one principal and one host kind are required");
@@ -205,6 +211,11 @@ export class Router {
     this.dir = dir;
     this.host = host;
     this.ledger = ledger;
+  }
+
+  /** The ledger can be shared: only records under this principal and host kind are ours to act on. */
+  private mine(rec: Rec): boolean {
+    return rec.key.startsWith(`${this.cfg.principal}|${this.cfg.hostKind}|`);
   }
 
   private note(rec: Rec, stage: string, now: number, reason = "", bindingId = ""): void {
@@ -335,6 +346,7 @@ export class Router {
     this.ledger.inflight.set(sessionKey, rec.key);
     this.ledger.attempts.set(sessionKey, [...recent, now]);
     Object.assign(rec, { state: "attempting", reason: "", sessionKey, epoch: fresh.epoch, attemptedAt: now });
+    this.reserved.add(rec.key);
     this.note(rec, "attempting", now, "", fresh.bindingId);
     return true;
   }
@@ -342,8 +354,15 @@ export class Router {
   /** The one write. Whatever happens here, it is never repeated. */
   dispatch(plan: Plan, now: number): void {
     const rec = this.ledger.records.get(plan.key);
+    if (!this.reserved.delete(plan.key)) return;
     if (!rec || rec.state !== "attempting") return;
-    const session = this.host.find(this.cfg.hostKind, plan.externalId).find((s) => s.online && s.epoch === plan.epoch);
+    // The same checks as evaluate: between the reserve and this write the
+    // session can change hands, or a second one can appear under the same id.
+    const matches = this.host.find(this.cfg.hostKind, plan.externalId);
+    if (matches.some((s) => s.owner !== this.cfg.principal)) { this.settle(rec, "refused", "foreign_session", now); return; }
+    const live = matches.filter((s) => s.online);
+    if (live.length > 1) { this.settle(rec, "refused", "ambiguous_destination", now); return; }
+    const session = live.find((s) => s.epoch === plan.epoch);
     if (!session) { this.settle(rec, "refused", "session_gone_before_write", now); return; }
     const text = [
       `[mock event ${EVENT_TYPE} ${rec.eventId}] work item ${rec.workItemId}, state_version ${rec.version}.`,
@@ -362,7 +381,7 @@ export class Router {
   pump(now: number): void {
     this.tick(now);
     for (const rec of [...this.ledger.records.values()]) {
-      if (!rec.key.startsWith(`${this.cfg.principal}|${this.cfg.hostKind}|`)) continue;
+      if (!this.mine(rec)) continue;
       const plan = this.evaluate(rec.key, now);
       if (plan && this.commit(plan, now)) this.dispatch(plan, now);
     }
@@ -383,7 +402,7 @@ export class Router {
 
   tick(now: number): void {
     for (const rec of this.ledger.records.values()) {
-      if (rec.state === "delivered" && now - rec.attemptedAt! >= this.cfg.ackTimeoutMs) {
+      if (this.mine(rec) && rec.state === "delivered" && now - rec.attemptedAt! >= this.cfg.ackTimeoutMs) {
         this.settle(rec, "delivery_unknown", "ack_timeout", now);
       }
     }
@@ -392,7 +411,7 @@ export class Router {
   /** After a restart an intent without an outcome is unknown. It is never sent again. */
   recover(now: number): void {
     for (const rec of this.ledger.records.values()) {
-      if (rec.state === "attempting") this.settle(rec, "delivery_unknown", "crash_after_intent", now);
+      if (this.mine(rec) && rec.state === "attempting") this.settle(rec, "delivery_unknown", "crash_after_intent", now);
     }
   }
 }
