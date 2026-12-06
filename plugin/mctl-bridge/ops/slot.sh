@@ -15,6 +15,8 @@
 #   slot.sh state <slot>              JSON: alive, seconds since last output, prompt (not heartbeat)
 #   slot.sh keys <slot> <string>      type into the slot (printf escapes: \r = Enter)
 #   slot.sh list                      running slots
+#   slot.sh status <slot>             prints running (exit 0) or absent (exit 3); any other exit is
+#                                     UNKNOWN (cannot tell): never read that as "absent"
 #
 # Slots run in --permission-mode default, never with --dangerously-skip-permissions.
 # The bridge's own tools and a fixed list of local work (see "Permission rules" below) are
@@ -76,6 +78,16 @@ running() {
   done
 }
 
+# pstate <slot>: 0 running, 3 absent, anything else UNKNOWN. A slot name with no usable user (and no
+# trusted experiment) cannot have a session, so it counts as absent; every other failure (sudo, the
+# socket, a timeout) is UNKNOWN and is never read as absent.
+pstate() {
+  local st=0
+  ( slotctx $1 ) >/dev/null 2>&1 || return 3
+  ( slotctx $1; cd /; as_ $PY -I $PTY status $D >/dev/null 2>&1 ) || st=$?
+  return $st
+}
+
 case $cmd in
   start)
     s=${1:?slot}; repo=${2:?repo dir}
@@ -88,10 +100,36 @@ case $cmd in
       [[ $4 =~ ^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$ ]] || { echo "bad session id for --resume (expected a UUID like the one 'slot.sh session-id' prints)" >&2; exit 2; }
       resume="--resume ${(qq)4} "
     fi
+    # One start at a time, held by this script itself until the pty host answers or the start fails:
+    # the check "is it running?", the slot count and the creation of the host (which replaces an old
+    # socket before it binds) must not interleave with another start. Re-executes under
+    # ops/slot-lock.py (macOS has no flock); a second start waits, then sees the slot running and refuses.
+    if [[ -z ${MCTL_BRIDGE_START_LOCKED:-} ]]; then
+      mkdir -p $H/run
+      exec /usr/bin/python3 -I ${0:A:h}/slot-lock.py $H/run/slot-start.lock ${MCTL_BRIDGE_START_LOCK_WAIT_S:-120} -- ${commands[zsh]:-zsh} ${0:A} start "$s" "$repo" "${(@)argv[3,-1]}"
+    fi
     slotctx $s
     as_ test -d "$repo" || { echo "no such dir $repo (as ${U:-the operator})" >&2; exit 2; }
-    if running | grep -qx "$s"; then echo "slot $s already running" >&2; exit 1; fi
-    n=$(running | grep -c . || true)
+    # Three outcomes, not two: an error while asking (sudo, the socket, a timeout) is UNKNOWN and
+    # refuses the start, because a second session over a running one is worse than no start.
+    st=0; ( cd /; as_ $PY -I $PTY status $D >/dev/null 2>&1 ) || st=$?
+    case $st in
+      0) echo "slot $s already running" >&2; exit 1 ;;
+      3) ;;
+      *) echo "slot $s: cannot tell whether it is running (status exit $st); not starting" >&2; exit 1 ;;
+    esac
+    # The slot count asks every other known slot three-way too: an unknown answer is not "absent".
+    n=0
+    for f in $H/etc/slot-*.pw(N); do
+      o=${${f:t}#slot-}; o=${o%.pw}
+      [[ $o == $s ]] && continue
+      st=0; pstate $o || st=$?
+      case $st in
+        0) n=$((n + 1)) ;;
+        3) ;;
+        *) echo "cannot tell whether slot $o is running (status exit $st); not starting $s" >&2; exit 1 ;;
+      esac
+    done
     (( n < MAX )) || { echo "already $n slots running (limit $MAX)" >&2; exit 1; }
     d=$D
     sh_home=${U:+$HOME_ROOT/$U}; sh_home=${sh_home:-$HOME}
@@ -246,6 +284,13 @@ RUN
     # cd to the slot's home first: the host starts in the operator's cwd, which the slot user
     # may not be allowed to enter.
     ( cd /; as_ $PY -I $PTY start $d $d/run.sh )
+    # Hold the start lock until the host answers (the socket is bound and serving) or the start fails.
+    ready=0
+    for i in {1..${MCTL_BRIDGE_START_READY_TRIES:-75}}; do
+      pstate $s && { ready=1; break; }
+      sleep 0.2
+    done
+    (( ready )) || { echo "slot $s: the pty host did not come up (no answer on its socket)" >&2; exit 1; }
     echo "started slot $s in ${repo:A} on model $MODEL (pty session in $d); accept the channels prompt with: slot.sh keys $s '\\r'"
     ;;
   stop)
@@ -271,6 +316,13 @@ RUN
     s=${1:?slot}; slotctx $s; as_ $PY -I $PTY keys $D "${2:?string}"
     ;;
   list) running ;;
+  status)  # running (0) | absent (3) | UNKNOWN (anything else)
+    s=${1:?slot}
+    [[ $s =~ ^[a-z0-9][a-z0-9-]{0,30}$ ]] || { echo "bad slot name" >&2; exit 2; }
+    slotctx $s
+    st=0; ( cd /; as_ $PY -I $PTY status $D ) >/dev/null 2>&1 || st=$?
+    case $st in 0) echo running; exit 0 ;; 3) echo absent; exit 3 ;; *) echo "UNKNOWN (status exit $st)" >&2; exit 1 ;; esac
+    ;;
   session-id)  # the running slot's current session id, from the hook's state file
     s=${1:?slot}
     [[ $s =~ ^[a-z0-9][a-z0-9-]{0,30}$ ]] || { echo "bad slot name" >&2; exit 2; }
