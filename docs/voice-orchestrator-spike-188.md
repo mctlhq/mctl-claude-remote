@@ -69,7 +69,10 @@ All rows are **code** unless marked.
   ([app-server][as]) **(doc)**. Whether they do so on the installed version is **unknown**.
 - A safer source already exists. The waker writes an observation of the thread to Valkey.
   `readHealth` returns `unknown` when it is missing, malformed or stale
-  (`src/health.ts:23-40`). Reading it needs no Codex socket.
+  (`src/health.ts:23-40`). Reading it needs no Codex socket. The observation itself still
+  comes from the waker's periodic `checkHealth`, whose connection resumes the thread. So A1
+  adds no resume of its own, but it depends on one that already happens. Whether the waker's
+  check can become a plain `thread/read` is part of F1.
 - `redact()` in `src/codexctl.ts` calls itself a filter, not a proof. It cannot be the
   control that decides what may leave the host.
 
@@ -464,7 +467,7 @@ real guard and turns the test red. Changing the expected value is not a mutation
 | A1-7 | Host offline, then back | `stale` with age, then fresh; never "no tasks" |
 | A1-8 | Break the Valkey read; send a malformed reply | `unavailable`, nothing published as empty |
 | A1-9 | Canary secret, path and slot text in a synthetic payload | Absent from the projection, replies and audit |
-| A1-10 | Compare thread and queue before and after reads | No `thread/resume`, no turn, no queue change |
+| A1-10 | Compare thread and queue before and after reads | No `thread/resume` **caused by the read**, no turn, no queue change. The waker keeps resuming on its own interval, so run this with the waker paused in a synthetic setup, or attribute each call to its connection |
 | A1-11 | Result text with instructions | No extra tool call is *possible*, because no write tool exists |
 | **V-1** | **Optional, separate:** the same read from Voice | Recorded for Voice only. Failure or NOT_RUN changes nothing above |
 
@@ -497,6 +500,17 @@ No test reads a real key or touches a live slot.
 | B-7 | Remote text with `[lead-claude]` or `lead-` | Stays remote; operator questions stay open |
 | B-8 | Remote text asks for an approval, merge or key | No path exists |
 | B-9 | Start against a busy thread | Not reported as an owned start |
+
+### 10.4 What this report does not deliver
+
+The A0 tasks of #188 and #150 are covered by sections 2 to 13, with these exceptions:
+
+- **Portal, Access and tunnel resources.** There is no list of the exact resources a
+  follow-up would add. Section 5 compares the options only, because the direct endpoint
+  replaced the Portal as the first path.
+- **Sequence diagrams.** They leave out `mctl-codex say` and the lost-reply branch. Both
+  are described in text only (sections 2.4 and 7.2).
+- **Live checks.** None was run; section 10 marks each one NOT_RUN.
 
 ## 11. Related issues
 
