@@ -347,9 +347,9 @@ Rules:
    on the next call.
 4. **Typed outcomes.** `ok`, `not_found`, `not_released`, `stale`, `unavailable`,
    `unauthorized`, `rate_limited`. A read that failed is `unavailable`, never an empty list.
-   **`not_found` needs proof of absence:** it is returned only when the projection is fresh
-   and the publisher marked it complete. With a stale, partial or unreadable projection every
-   id that is not in it, foreign ones included, gets the same `stale` or `unavailable`.
+   **`not_found` needs proof of absence:** it is returned only from a fresh projection that
+   covers one complete, consistent read of the source. In every other case an id that is not
+   in it, foreign ones included, gets the same `stale` or `unavailable`.
 5. **Bounds.** Proposed: a result of at most 16 KiB (the queue's own payload limit), a rate
    limit per principal, and the projection deleted after a short period (7 days).
 6. **Audit.** Principal, client, tool, task id, outcome and time. No result text and no
@@ -361,12 +361,22 @@ Rules:
    take only a task id, show only this principal's tasks and results already released to
    them, never return a list of ids, and are rate limited and audited. So everything a
    released result could pull in is something the owner was already allowed to read.
-9. **Ordered updates.** Each publisher start gets a new epoch from the store, which only
-   grows, and numbers its pushes from one. The store replaces the projection in one atomic
-   step, only if (epoch, sequence) is greater than the stored pair; anything else is refused
-   and counted. A restart therefore gets a higher epoch, and a delayed push from the old
-   process cannot win. Age is measured from the observation time, with a limit on clock skew,
-   never from the time of arrival.
+9. **Only the current publisher writes, in order.** A push from a replaced publisher, an
+   old or a replayed push never changes the projection, also before the new publisher's
+   first push and after the projection was deleted. Age counts from the time of observation.
+
+This list says what A1 must guarantee. **How is not designed here**, and the A1 proposal has
+to answer these points before any code, each with a test that fails without the guarantee:
+
+- **Complete read.** How the publisher proves that the list of tasks and every record it
+  needs belong to one consistent snapshot. Its own "complete" flag is not a proof. If the
+  source cannot give that proof, A1 never returns `not_found`, only `unavailable`.
+- **Failed refresh.** How the endpoint learns that a refresh failed, so that an earlier
+  complete projection stops supporting `not_found` at once and not only when it expires. If
+  the publisher cannot report it, a missed push interval has the same effect.
+- **Writer order.** Where the active publisher epoch and the last accepted sequence are
+  kept, so that they outlive the projection, and how each push is checked against them in
+  one atomic step.
 
 What has to be built, and does not exist today: an owner on task records, a release marker
 for results, a read-only Valkey user, the publisher with its write-only identity, the
@@ -415,7 +425,12 @@ If none can be proven, the answer is to **stay read-only**, not to accept the ra
   history. Found means adopt it. Not found after a complete read means a human decides. An
   incomplete read stays `unknown`. No automatic retry.
 - **Joined turns:** a start that returns a turn already running is not an owned start.
-- **Start parameters:** the configured thread and the text only. Model, effort, working
+- **Start parameters:** the configured thread, the text, and a correlation id that **our
+  server** creates and stores before the start. It travels as `clientUserMessageId`, as the
+  waker's wake ids do today, and recovery looks for it in the history. The client never
+  chooses it, and it needs a prefix that does not count as the operator speaking (section
+  2.4). Whether the id survives into the history of the installed version is **unknown** and
+  has to be shown before B; without that, recovery always ends with a human. Model, effort, working
   directory, sandbox and approval overrides from a client are refused.
 - **Follow-up** is a new request linked to the old task, not a steer.
 - **Cancel** is deferred. `turn/interrupt` needs an exact turn id, and interrupting the
@@ -488,7 +503,8 @@ real guard and turns the test red. Changing the expected value is not a mutation
 | A1-9 | Canary secret, path and slot text in a synthetic payload | Absent from the projection, replies and audit |
 | A1-10 | Compare thread and queue before and after reads | No `thread/resume` **caused by the read**, no turn, no queue change. The waker keeps resuming on its own interval, so run this with the waker paused in a synthetic setup, or attribute each call to its connection |
 | A1-11 | Result text that tells ChatGPT to read other tasks | Extra read calls may happen. They return only this principal's released data, count against the rate limit and are audited. No write tool exists |
-| A1-12 | Push out of order, replay an old push, restart the publisher, then let the old process push once more | Only a higher (epoch, sequence) replaces the projection; the late push is refused and counted |
+| A1-12 | Push out of order; replay an old push; start a new publisher and let the old one push before the new one's first push; the same after the projection was deleted | Every such push is refused and counted; the projection does not change |
+| A1-13 | Fail one source read during a refresh, after a complete projection was published; change the task list while it is being read | No `not_found` from either; `stale` or `unavailable` |
 | **V-1** | **Optional, separate:** the same read from Voice | Recorded for Voice only. Failure or NOT_RUN changes nothing above |
 
 ### 10.2 #150, synthetic first and then on the host in approved stages
@@ -521,6 +537,7 @@ No test reads a real key or touches a live slot.
 | B-8 | Remote text asks for an approval, merge or key | No path exists |
 | B-9 | Start against a busy thread | Not reported as an owned start |
 | B-10 | Revoke the grant while the request is queued; make the grant check fail | `failed` with reason `revoked`, no turn; stays `queued`, no turn |
+| B-11 | Start a turn, drop the reply, restart, read the history | The stored correlation id is found on exactly that turn; if the id is missing, `unknown` and a human decides |
 
 ### 10.4 What this report does not deliver
 
