@@ -39,7 +39,8 @@ Pins and evidence classes:
    and `questions` all call `thread/resume` first. #150's binding scope excludes calls that
    can load or change a thread, and the raw CLI output is wider than A1 may release.
 4. **Recommended for A1:** the outbound projection (option A in section 5). Keep the
-   Secure MCP Tunnel as the fallback, and do not depend on the Cloudflare MCP Portal.
+   Secure MCP Tunnel only as a gated fallback (section 5), and do not depend on the
+   Cloudflare MCP Portal.
 5. **Recommended for #150:** a dedicated macOS user *and* the Codex sandbox *and* disabled
    native connectors. Each closes a hole the other two leave open.
 
@@ -269,8 +270,10 @@ Reasons:
   control socket, which #150's binding scope requires.
 - B is documented for private MCP servers that must not be public, keeps requests outbound
   only, and is not for public distribution ([Secure MCP Tunnel][tu]). It puts a component
-  that executes remote requests on the most privileged host we have, so it is safer after
-  #150 than before.
+  that executes remote requests on the most privileged host we have. It is therefore a
+  fallback only once a design shows that the service behind the tunnel meets the same
+  binding scope as A: no route to raw logs, privileged APIs or the control socket, proven
+  by the A1 tests against that service. Until then it is a comparison trial, not a fallback.
 - C: the [Portal][cp] can hide per-user identity behind a shared admin credential when user
   authentication is off, and that credential can expire. On mctlhq/.github#236 the owner
   preferred new endpoints that do not depend on the Portal.
@@ -350,7 +353,10 @@ Rules:
    **`not_found` needs proof of absence:** it is returned only from a fresh projection that
    covers one complete, consistent read of the source. It means "not there at the time of
    that read", and the answer carries that time. In every other case an id that is not in
-   it, foreign ones included, gets the same `stale` or `unavailable`.
+   it, foreign ones included, gets the same `stale` or `unavailable`. **`not_released` has
+   the same guard:** it needs the release marker read in that fresh, complete read. A
+   marker that could not be read, or a stale projection, gives `unavailable` or `stale`,
+   never `not_released`.
 5. **Bounds.** Proposed: a result of at most 16 KiB (the queue's own payload limit), a rate
    limit per principal, and the projection deleted after a short period (7 days).
 6. **Audit.** Principal, client, tool, task id, outcome and time. No result text and no
@@ -450,7 +456,7 @@ If none can be proven, the answer is to **stay read-only**, not to accept the ra
 | Cross-slot disclosure through a shared thread (#108) | Convention | Only results marked for release (A1) |
 | Secret inside a result | `redact()` is a filter | Allowlist, release marker, size limit (A1). **Residual risk:** a person or model can still mark bad text for release |
 | A compromised endpoint | Not applicable yet | It holds only the projection; it cannot reach the host (A1, option A) |
-| A compromised publisher on the host | Not applicable yet | Read-only Valkey user, write-only push identity, not the operator's user (A1) |
+| A compromised publisher on the host | Not applicable yet | Read-only Valkey user, write-only push identity, not the operator's user (A1). These limit what it can change, not what it can copy: it reads whole task records and supplies the result text, so it **can** put private payload text into the projection. The endpoint checks each pushed record against the field allowlist, types and size limits and refuses a record that fails; that cannot tell copied text from a real report. **Residual risk, accepted only with this stated:** a compromised publisher can disclose what it can read to the principal that owns the task. A1 must name the record fields the publisher's Valkey user can read, and keep it to the fields the projection needs |
 | Remote text counted as the operator's answer | Possible if `say` is reused (section 2.4) | Provenance from authenticated admission (B) |
 | Two writers in one thread | Possible now between local writers | Section 7 (B) |
 | Duplicate or replayed request | No deduplication in Codex 0.163 (recorded) | Key and digest (B) |
@@ -507,6 +513,8 @@ real guard and turns the test red. Changing the expected value is not a mutation
 | A1-11 | Result text that tells ChatGPT to read other tasks | Extra read calls may happen. They return only this principal's released data, count against the rate limit and are audited. No write tool exists |
 | A1-12 | Push out of order; replay an old push; start a new publisher and let the old one push before the new one's first push; the same after the projection was deleted | Every such push is refused and counted; the projection does not change |
 | A1-13 | Fail one source read during a refresh, after a complete projection was published; change the task list while it is being read | After a reported failure or a mixed read: no `not_found`, only `stale` or `unavailable`. With the publisher cut off: `not_found` only within the freshness limit and with the time of the read |
+| A1-14 | Read a result whose release marker could not be read; read one from a stale projection | `unavailable` or `stale`, never `not_released` |
+| A1-15 | Push a record with a field outside the allowlist, a wrong type or an oversized result | Refused and counted; the projection does not change |
 | **V-1** | **Optional, separate:** the same read from Voice | Recorded for Voice only. Failure or NOT_RUN changes nothing above |
 
 ### 10.2 #150, synthetic first and then on the host in approved stages
@@ -587,11 +595,11 @@ A1 does not wait for #150. B waits for everything on its left.
 
 | Draft | Scope | GO when | NO-GO when |
 | --- | --- | --- | --- |
-| F1 "A1: read-only projection" | Owner and release marker on tasks, read-only Valkey user, publisher, off by default | Tests A1-3, A1-8, A1-9, A1-10, A1-12, A1-13 pass with mutations | It needs the Codex socket, or raw payloads |
-| F2 "A1: MCP endpoint" | Own audience, principal list, three tools, audit (mctl-api) | Tests A1-4 to A1-6, A1-12 and A1-13 pass end to end | Access can rest only on the shared `mctl` scope |
+| F1 "A1: read-only projection" | Owner and release marker on tasks, read-only Valkey user, publisher, off by default | Tests A1-3, A1-8, A1-9, A1-10, A1-12 to A1-15 pass with mutations | It needs the Codex socket, or raw payloads |
+| F2 "A1: MCP endpoint" | Own audience, principal list, three tools, audit (mctl-api) | Tests A1-4 to A1-6 and A1-12 to A1-15 pass end to end | Access can rest only on the shared `mctl` scope |
 | F3 "#150: orchestrator user and policy" | Scripts with dry run, orchestrator probe, synthetic tests; no host change | I-1 to I-8 pass in fixtures | The own socket or the connectors cannot be denied |
 | F4 "#150: host stages" | Operator runbook: inventory, user, policy, key move, cut-over | Each stage approved on its own | Desktop or phone stops working and no rollback exists |
-| F5 "Local writers share one lock" | `say` and the reminders take the same lock as wakes | Race test shows one start | None; useful without #188. Does not cover native clients |
+| F5 "Local writers share one lock" | `say` and the reminders take the same lock as wakes, with fencing as in section 7 | Race test shows one start; and a lease that expires during an unconfirmed `turn/start`, with its reply lost, keeps the thread reserved (`unknown`) for all three local paths until history settles it | None; useful without #188. Does not cover native clients |
 | F6 "B: remote requests" | Section 7 | #150 evidence, exclusion proven, separate GO | Any required writer can bypass the boundary |
 
 Publishing, DevLoop and prompt-answer brokers are deliberately not drafted: section 3.4
