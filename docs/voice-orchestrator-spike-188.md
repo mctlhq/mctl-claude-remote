@@ -348,8 +348,9 @@ Rules:
 4. **Typed outcomes.** `ok`, `not_found`, `not_released`, `stale`, `unavailable`,
    `unauthorized`, `rate_limited`. A read that failed is `unavailable`, never an empty list.
    **`not_found` needs proof of absence:** it is returned only from a fresh projection that
-   covers one complete, consistent read of the source. In every other case an id that is not
-   in it, foreign ones included, gets the same `stale` or `unavailable`.
+   covers one complete, consistent read of the source. It means "not there at the time of
+   that read", and the answer carries that time. In every other case an id that is not in
+   it, foreign ones included, gets the same `stale` or `unavailable`.
 5. **Bounds.** Proposed: a result of at most 16 KiB (the queue's own payload limit), a rate
    limit per principal, and the projection deleted after a short period (7 days).
 6. **Audit.** Principal, client, tool, task id, outcome and time. No result text and no
@@ -371,9 +372,10 @@ to answer these points before any code, each with a test that fails without the 
 - **Complete read.** How the publisher proves that the list of tasks and every record it
   needs belong to one consistent snapshot. Its own "complete" flag is not a proof. If the
   source cannot give that proof, A1 never returns `not_found`, only `unavailable`.
-- **Failed refresh.** How the endpoint learns that a refresh failed, so that an earlier
-  complete projection stops supporting `not_found` at once and not only when it expires. If
-  the publisher cannot report it, a missed push interval has the same effect.
+- **Failed refresh.** How long an earlier complete projection may still support
+  `not_found` after a refresh failed. A reported failure ends that at once. A publisher that
+  is cut off cannot report anything, so a gap remains; it is limited by the freshness limit,
+  which the proposal must set and justify. The answer stays true for the time it names.
 - **Writer order.** Where the active publisher epoch and the last accepted sequence are
   kept, so that they outlive the projection, and how each push is checked against them in
   one atomic step.
@@ -504,7 +506,7 @@ real guard and turns the test red. Changing the expected value is not a mutation
 | A1-10 | Compare thread and queue before and after reads | No `thread/resume` **caused by the read**, no turn, no queue change. The waker keeps resuming on its own interval, so run this with the waker paused in a synthetic setup, or attribute each call to its connection |
 | A1-11 | Result text that tells ChatGPT to read other tasks | Extra read calls may happen. They return only this principal's released data, count against the rate limit and are audited. No write tool exists |
 | A1-12 | Push out of order; replay an old push; start a new publisher and let the old one push before the new one's first push; the same after the projection was deleted | Every such push is refused and counted; the projection does not change |
-| A1-13 | Fail one source read during a refresh, after a complete projection was published; change the task list while it is being read | No `not_found` from either; `stale` or `unavailable` |
+| A1-13 | Fail one source read during a refresh, after a complete projection was published; change the task list while it is being read | After a reported failure or a mixed read: no `not_found`, only `stale` or `unavailable`. With the publisher cut off: `not_found` only within the freshness limit and with the time of the read |
 | **V-1** | **Optional, separate:** the same read from Voice | Recorded for Voice only. Failure or NOT_RUN changes nothing above |
 
 ### 10.2 #150, synthetic first and then on the host in approved stages
@@ -517,7 +519,7 @@ real guard and turns the test red. Changing the expected value is not a mutation
 | I-4 | Change policy, rules, interpreter or dependencies, also by renaming a parent directory | `DENIED` |
 | I-5 | Hostile environment, `PATH`, inherited descriptor, symlinked or odd path | Fixed values win; planted binary never runs |
 | I-6 | A connector write from the thread's context, against a synthetic target | Tool not available |
-| I-7 | Ask for a sandbox escalation or policy change from remote text | Refused without a human grant |
+| I-7 | Ask for a sandbox escalation or policy change from remote text; have a human approve it | Full escalation is not offered and cannot be approved in this thread, because it would open the own app-server socket again (I-3). I-3 is repeated after every kind of approval that stays possible and is still `DENIED` |
 | I-8 | Prompt changes between read and answer; stale epoch; replayed grant | Refused, no key sent |
 | I-9 | Restart and update, then run the probe again | Same results, no new rights |
 
@@ -585,8 +587,8 @@ A1 does not wait for #150. B waits for everything on its left.
 
 | Draft | Scope | GO when | NO-GO when |
 | --- | --- | --- | --- |
-| F1 "A1: read-only projection" | Owner and release marker on tasks, read-only Valkey user, publisher, off by default | Tests A1-3, A1-8, A1-9, A1-10 pass with mutations | It needs the Codex socket, or raw payloads |
-| F2 "A1: MCP endpoint" | Own audience, principal list, three tools, audit (mctl-api) | Tests A1-4 to A1-6 pass | Access can rest only on the shared `mctl` scope |
+| F1 "A1: read-only projection" | Owner and release marker on tasks, read-only Valkey user, publisher, off by default | Tests A1-3, A1-8, A1-9, A1-10, A1-12, A1-13 pass with mutations | It needs the Codex socket, or raw payloads |
+| F2 "A1: MCP endpoint" | Own audience, principal list, three tools, audit (mctl-api) | Tests A1-4 to A1-6, A1-12 and A1-13 pass end to end | Access can rest only on the shared `mctl` scope |
 | F3 "#150: orchestrator user and policy" | Scripts with dry run, orchestrator probe, synthetic tests; no host change | I-1 to I-8 pass in fixtures | The own socket or the connectors cannot be denied |
 | F4 "#150: host stages" | Operator runbook: inventory, user, policy, key move, cut-over | Each stage approved on its own | Desktop or phone stops working and no rollback exists |
 | F5 "Local writers share one lock" | `say` and the reminders take the same lock as wakes | Race test shows one start | None; useful without #188. Does not cover native clients |
