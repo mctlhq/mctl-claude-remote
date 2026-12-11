@@ -309,9 +309,10 @@ sequenceDiagram
     participant W as Waker, the only programmatic starter
     participant C as Orchestrator, isolated (#150)
     O->>M: submit_task(request_id, text)
-    M->>Q: atomic claim on (principal, request_id, digest)
+    M->>Q: atomic claim on (principal, operation, request_id), digest compared
     M-->>O: accepted, queued
     W->>Q: take the next record
+    W->>W: check the live grant again, refuse if revoked
     W->>C: turn/start in an exclusive window
     C->>Q: result, released by the orchestrator
     O->>M: get_task_result(task_id)
@@ -346,13 +347,26 @@ Rules:
    on the next call.
 4. **Typed outcomes.** `ok`, `not_found`, `not_released`, `stale`, `unavailable`,
    `unauthorized`, `rate_limited`. A read that failed is `unavailable`, never an empty list.
+   **`not_found` needs proof of absence:** it is returned only when the projection is fresh
+   and the publisher marked it complete. With a stale, partial or unreadable projection every
+   id that is not in it, foreign ones included, gets the same `stale` or `unavailable`.
 5. **Bounds.** Proposed: a result of at most 16 KiB (the queue's own payload limit), a rate
    limit per principal, and the projection deleted after a short period (7 days).
 6. **Audit.** Principal, client, tool, task id, outcome and time. No result text and no
    tokens.
 7. **No arguments beyond `task_id`.** No thread id, path, cursor, filter or free text.
 8. **Output is untrusted data.** It is marked as such, because slot and repository text can
-   carry instructions aimed at ChatGPT.
+   carry instructions aimed at ChatGPT. Such text can still make ChatGPT call the other read
+   tools. Marking does not prevent that. What limits the damage is server-side: the tools
+   take only a task id, show only this principal's tasks and results already released to
+   them, never return a list of ids, and are rate limited and audited. So everything a
+   released result could pull in is something the owner was already allowed to read.
+9. **Ordered updates.** Each publisher start gets a new epoch from the store, which only
+   grows, and numbers its pushes from one. The store replaces the projection in one atomic
+   step, only if (epoch, sequence) is greater than the stored pair; anything else is refused
+   and counted. A restart therefore gets a higher epoch, and a delayed push from the old
+   process cannot win. Age is measured from the observation time, with a limit on clock skew,
+   never from the time of arrival.
 
 What has to be built, and does not exist today: an owner on task records, a release marker
 for results, a read-only Valkey user, the publisher with its write-only identity, the
@@ -389,6 +403,11 @@ If none can be proven, the answer is to **stay read-only**, not to accept the ra
   refused as `conflict`.
 - **States:** `accepted`, `queued`, `starting`, `running`, `done`, `failed`, `unknown`. The
   intent is stored before the start, as the waker and `say` do now.
+- **Live grant at the start, not only at admission.** Right before `turn/start` the waker
+  checks that the principal's grant still exists and still covers the operation. Revoked or
+  expired means the request ends as `failed` with reason `revoked`. A check that could not be
+  made leaves it `queued`; it never counts as a yes. A short gap between this check and the
+  start remains, and is stated to the owner as such.
 - **Fencing:** each starter holds a token that only grows. An expired holder cannot renew,
   release or finish. A lease that ends while a turn may have started becomes `unknown`; it
   does not free the thread.
@@ -461,14 +480,15 @@ real guard and turns the test red. Changing the expected value is not a mutation
 | A1-1 | Text ChatGPT on the web connects, lists tools and reads a status | Three read-only tools, correct state and age |
 | A1-2 | Read a released result | Exact bytes, digest matches |
 | A1-3 | Read an unreleased result | `not_released`, no text |
-| A1-4 | Another principal; an unknown id | Same `not_found` for both |
+| A1-4 | Another principal; an unknown id. Repeat with a stale and with a partial projection | Same `not_found` for both when fresh and complete; otherwise the same `stale` or `unavailable` for both |
 | A1-5 | Token for another audience; expired token | `unauthorized` |
 | A1-6 | Revoke the grant in mid-conversation | The next call fails |
 | A1-7 | Host offline, then back | `stale` with age, then fresh; never "no tasks" |
 | A1-8 | Break the Valkey read; send a malformed reply | `unavailable`, nothing published as empty |
 | A1-9 | Canary secret, path and slot text in a synthetic payload | Absent from the projection, replies and audit |
 | A1-10 | Compare thread and queue before and after reads | No `thread/resume` **caused by the read**, no turn, no queue change. The waker keeps resuming on its own interval, so run this with the waker paused in a synthetic setup, or attribute each call to its connection |
-| A1-11 | Result text with instructions | No extra tool call is *possible*, because no write tool exists |
+| A1-11 | Result text that tells ChatGPT to read other tasks | Extra read calls may happen. They return only this principal's released data, count against the rate limit and are audited. No write tool exists |
+| A1-12 | Push out of order, replay an old push, restart the publisher, then let the old process push once more | Only a higher (epoch, sequence) replaces the projection; the late push is refused and counted |
 | **V-1** | **Optional, separate:** the same read from Voice | Recorded for Voice only. Failure or NOT_RUN changes nothing above |
 
 ### 10.2 #150, synthetic first and then on the host in approved stages
@@ -500,6 +520,7 @@ No test reads a real key or touches a live slot.
 | B-7 | Remote text with `[lead-claude]` or `lead-` | Stays remote; operator questions stay open |
 | B-8 | Remote text asks for an approval, merge or key | No path exists |
 | B-9 | Start against a busy thread | Not reported as an owned start |
+| B-10 | Revoke the grant while the request is queued; make the grant check fail | `failed` with reason `revoked`, no turn; stays `queued`, no turn |
 
 ### 10.4 What this report does not deliver
 
