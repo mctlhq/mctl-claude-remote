@@ -354,6 +354,10 @@ class RenderedScreen(unittest.TestCase):
         self.assertEqual(s_.recv(16), b"bad"); s_.close()
         time.sleep(0.5)
         self.assertNotIn("GOT-KEYS", run("show", self.d, "50").stdout, "an incomplete K request typed")
+        s_ = socket.socket(socket.AF_UNIX); s_.connect(os.path.join(self.d, "ctl.sock"))
+        s_.sendall(b"S")  # nor is any other request: the host would otherwise be held up and then answer
+        s_.settimeout(6)
+        self.assertEqual(s_.recv(16), b"bad"); s_.close()
 
     def test_a_question_with_a_single_numbered_line_is_not_a_permission_prompt(self):
         self.start("single")

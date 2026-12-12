@@ -768,27 +768,35 @@ describe("slot.sh status and start's process check", () => {
       expect(fs.readFileSync(victim, "utf8")).toBe("keep me");
     }, 30_000);
 
-    test("hold writes the file and returns only once no autostart run holds the lock", () => {
+    test("hold writes the file and returns only once no autostart run holds the lock", async () => {
       const { env } = sandbox(3);
       const run_ = path.join(env.MCTL_BRIDGE_HOME!, "run");
       fs.mkdirSync(run_, { recursive: true });
       const lock = path.join(run_, "slot-autostart.lock");
-      // a "run in progress": holds the autostart lock for 2 s
-      const holder = spawn("/usr/bin/python3", ["-I", "-c", "import fcntl,os,sys,time\nfd=os.open(sys.argv[1],os.O_RDWR|os.O_CREAT,0o600); fcntl.flock(fd,fcntl.LOCK_EX); print('locked',flush=True); time.sleep(2)", lock], { stdio: ["ignore", "pipe", "ignore"] });
-      const t0 = Date.now();
-      for (let i = 0; i < 100 && !fs.existsSync(lock); i++) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50);
-      expect(fs.existsSync(lock)).toBe(true); // bounded: a helper that died early fails the test, it does not hang it
-      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 300);
-      const r = sh(["hold", "a"], env);
-      expect(r.status).toBe(0);
-      expect(Date.now() - t0).toBeGreaterThanOrEqual(1500); // it waited for the run
-      expect(fs.existsSync(path.join(run_, "slot-a.hold"))).toBe(true);
-      holder.kill();
+      // a "run in progress": takes the autostart lock, says so, and keeps it until killed
+      const locker = () => {
+        const p = spawn("/usr/bin/python3", ["-I", "-c", "import fcntl,os,sys,time\nfd=os.open(sys.argv[1],os.O_RDWR|os.O_CREAT,0o600); fcntl.flock(fd,fcntl.LOCK_EX); print('locked',flush=True); time.sleep(60)", lock], { stdio: ["ignore", "pipe", "ignore"] });
+        const locked = new Promise<void>((ok, bad) => {
+          p.stdout!.on("data", (d) => String(d).includes("locked") && ok());
+          p.on("exit", () => bad(new Error("lock helper exited before it held the lock")));
+        });
+        return { p, locked };
+      };
+      const exited = (p: ReturnType<typeof spawn>) => new Promise<number | null>((ok) => p.on("exit", (c) => ok(c)));
+      const h1 = locker();
+      await h1.locked; // the lock is really held, not merely the file created
+      const hold = spawn("zsh", [path.join(OPS, "slot.sh"), "hold", "a"], { env, stdio: "ignore" });
+      const done = exited(hold);
+      const early = await Promise.race([done.then(() => "exited"), new Promise((ok) => setTimeout(() => ok("waiting"), 1500))]);
+      expect(early).toBe("waiting"); // cannot return while a run holds the lock, however slow the scheduler
+      expect(fs.existsSync(path.join(run_, "slot-a.hold"))).toBe(true); // written before the wait
+      h1.p.kill();
+      expect(await done).toBe(0);
       // a run that does not finish in time: hold is written, the command fails loudly
-      const stuck = spawn("/usr/bin/python3", ["-I", "-c", "import fcntl,os,sys,time\nfd=os.open(sys.argv[1],os.O_RDWR|os.O_CREAT,0o600); fcntl.flock(fd,fcntl.LOCK_EX); time.sleep(10)", lock], { stdio: "ignore" });
-      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 500);
+      const h2 = locker();
+      await h2.locked;
       const r2 = sh(["hold", "b"], { ...env, MCTL_BRIDGE_HOLD_WAIT_S: "1" });
-      stuck.kill();
+      h2.p.kill();
       expect(r2.status).toBe(1);
       expect(r2.stderr).toContain("did not finish in time");
       expect(fs.existsSync(path.join(run_, "slot-b.hold"))).toBe(true);

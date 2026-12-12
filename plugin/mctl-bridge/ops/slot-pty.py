@@ -307,8 +307,8 @@ def serve(d, argv):
                     req += x
             except socket.timeout: pass
             cmd, arg = req[:1], req[1:]
-            if cmd == b"K" and not complete:
-                c.sendall(b"bad")  # a request cut off by the read deadline is never typed (no half key sequence)
+            if not complete:
+                c.sendall(b"bad")  # a request cut off by the read deadline is never served (no half key sequence)
             elif cmd == b"K" and alive: os.write(fd, arg); c.sendall(b"ok")
             elif cmd == b"K": c.sendall(b"dead")
             elif cmd == b"P": c.sendall(b"alive" if alive else b"dead")
