@@ -447,6 +447,7 @@ M=[
  ("pty: confirm never presses on a slot someone typed into", PTY, '                    if keyed:\n', '                    if False:\n', 1),
  ("pty: one confirm Enter per host", PTY, '                        keyed = True  # one Enter per host', '                        pass  # one Enter per host', 1),
  ("pty: an incomplete confirm request is not acted on", PTY, '            if cmd == b"C" and not complete:', '            if False:', 1),
+ ("pty: the host enforces the confirm TTL", PTY, 'if not math.isfinite(exp) or exp > time.time() + CONFIRM_TTL_S + 0.5:', 'if False:', 1),
  ("pty: an expired confirm request is refused", PTY, '                elif time.time() > exp:', '                elif False:', 1),
  ("pty: a lower-case dialog footer is still a dialog", PTY, 'FOOTER = re.compile(r"enter to confirm|esc to cancel|press enter to continue", re.IGNORECASE)', 'FOOTER = re.compile(r"Enter to confirm|Esc to cancel|Press Enter to continue")', 1),
  ("pty: idle time is not measured", PTY, '"idle_s": round(time.time() - last_out, 1)', '"idle_s": 0.0', 1),

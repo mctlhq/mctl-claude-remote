@@ -413,6 +413,10 @@ class RenderedScreen(unittest.TestCase):
         s_ = socket.socket(socket.AF_UNIX); s_.connect(os.path.join(self.d, "ctl.sock"))
         s_.sendall(("C%s %.3f" % (h, time.time() - 1)).encode()); s_.shutdown(socket.SHUT_WR)
         self.assertEqual(s_.recv(16), b"expired"); s_.close()
+        for far in ("inf", "nan", "%.3f" % (time.time() + 60)):  # a caller cannot stretch the TTL
+            s_ = socket.socket(socket.AF_UNIX); s_.connect(os.path.join(self.d, "ctl.sock"))
+            s_.sendall(("C%s %s" % (h, far)).encode()); s_.shutdown(socket.SHUT_WR)
+            self.assertEqual(s_.recv(16), b"bad", far); s_.close()
         time.sleep(0.5)
         self.assertNotIn("GOT-KEYS", run("show", self.d, "50").stdout, "a late request pressed Enter")
 

@@ -20,7 +20,7 @@ session and read its output:
   slot-pty.py stop  <dir>                   ask the child to end (SIGTERM), then SIGKILL
 The socket is only reachable by the slot user (and root); nothing here reads credentials.
 """
-import codecs, fcntl, hashlib, json, os, pty, re, select, signal, socket, struct, sys, termios, time, unicodedata
+import math, codecs, fcntl, hashlib, json, os, pty, re, select, signal, socket, struct, sys, termios, time, unicodedata
 
 def sock_path(d): return os.path.join(d, "ctl.sock")
 
@@ -318,6 +318,8 @@ def serve(d, argv):
                     exp = float(exp)
                 except ValueError:
                     c.sendall(b"bad"); continue
+                if not math.isfinite(exp) or exp > time.time() + CONFIRM_TTL_S + 0.5:
+                    c.sendall(b"bad"); continue  # the host enforces the TTL; a caller cannot extend it
                 if not alive: c.sendall(b"dead")
                 elif time.time() > exp:
                     c.sendall(b"expired")  # the caller gave up on this request: never act on it late
