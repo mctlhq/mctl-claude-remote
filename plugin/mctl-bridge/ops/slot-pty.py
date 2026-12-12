@@ -299,15 +299,17 @@ def serve(d, argv):
         if srv not in r: continue
         c, _ = srv.accept()
         try:
-            req = b""; c.settimeout(2)
+            req = b""; c.settimeout(2); complete = False
             try:
                 while True:
                     x = c.recv(65536)
-                    if not x: break
+                    if not x: complete = True; break
                     req += x
             except socket.timeout: pass
             cmd, arg = req[:1], req[1:]
-            if cmd == b"C":
+            if cmd == b"C" and not complete:
+                c.sendall(b"bad")  # a request cut off by the read timeout is never acted on
+            elif cmd == b"C":
                 # Enter only if the screen still shows the prompt with this hash. The host serves one
                 # request at a time and reads no pty output meanwhile, so nothing can change the screen
                 # (or slip a key in) between this check and the write.
