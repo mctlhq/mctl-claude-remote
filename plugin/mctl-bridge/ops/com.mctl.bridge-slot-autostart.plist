@@ -15,8 +15,13 @@
     <key>MCTL_BRIDGE_HOME</key><string>@H@</string>
     <key>MCTL_BRIDGE_PORT</key><string>@PORT@</string>
     <key>MCTL_BRIDGE_AUTOSTART_SLOTS</key><string>a=@SLOT_A_REPO@ b=@SLOT_B_REPO@</string>
+    <!-- Press Enter on the development-channel warning (our own channel, cursor on option 1) that every
+         fresh start ends at; any other dialog or prompt is left alone. See slot-autostart.py. -->
+    <key>MCTL_BRIDGE_AUTOSTART_CONFIRM_DEV_CHANNELS</key><string>1</string>
   </dict>
   <key>RunAtLoad</key><true/>
+  <!-- Every 5 minutes as well: a run is idempotent (a live slot is untouched) and takes a lock. -->
+  <key>StartInterval</key><integer>300</integer>
   <key>ProcessType</key><string>Background</string>
   <key>StandardOutPath</key><string>/dev/null</string>
   <key>StandardErrorPath</key><string>/dev/null</string>

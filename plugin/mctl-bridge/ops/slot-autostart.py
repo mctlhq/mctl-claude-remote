@@ -25,9 +25,19 @@ the slot's Valkey user (ACL SETUSER, SADD slots-allowed, ACL SAVE), rewrites the
 new registration turns the dead session's other open tasks into delivery_unknown (for the operator)
 and resets the busy flag. This script itself never writes to Valkey.
 
-It never presses a key. `slot.sh start` ends at the development-channel dialog, which this repository
-leaves to the orchestrator or the operator; when the slot has not registered and a dialog is waiting,
-the status line says NEEDS-DIALOG (kind and hash only) and the exit is 3.
+It presses at most one key, Enter, and only on the development-channel warning that `slot.sh start`
+always ends at, when MCTL_BRIDGE_AUTOSTART_CONFIRM_DEV_CHANNELS=1. That dialog is recognised by its
+content, not by a hash (the hash covers the whole screen and changes with every Claude Code wording or
+banner): kind "dialog", a line "Loading development channels", the channel line naming exactly
+"server:mctl-bridge", and the cursor on option 1 "I am using this for local development". A permission
+prompt (kind "permission") or any other dialog is never answered. The screen is read again right before
+the key; a changed or unreadable screen means no key. Anything else stays with the orchestrator or the
+operator: when the slot has not registered and a dialog is waiting, the status line says NEEDS-DIALOG (kind and hash only) and the exit is 3.
+
+Since 2026-12-12 launchd also runs it every 5 minutes (StartInterval), not only at load: on 11.12 the
+dialog rendered after the one boot run had given up ("shows no dialog"), and both slots sat at it for
+23 hours. A slot the operator stopped on purpose is kept down by a hold file <bridge-dir>/run/slot-<name>.hold
+(any content): such a slot is skipped and nothing is started or pressed.
 
 One run at a time: an exclusive lock on <bridge-dir>/run/slot-autostart.lock that the kernel drops when
 the process dies; a run that cannot take it touches no log file. ONE deadline (MCTL_BRIDGE_AUTOSTART_DEADLINE_S;
@@ -44,7 +54,7 @@ Worst wins: 2, then 3, then 1.
 Environment: MCTL_BRIDGE_HOME (~/mctl-bridge), MCTL_BRIDGE_AUTOSTART_SLOTS (required),
 MCTL_BRIDGE_STALE_S (90), MCTL_BRIDGE_AUTOSTART_TRIES (24) x MCTL_BRIDGE_AUTOSTART_INTERVAL_S (5) for the
 bridge wait, MCTL_BRIDGE_AUTOSTART_START_TIMEOUT_S (120) for one slot.sh start, MCTL_BRIDGE_AUTOSTART_REG_TRIES (12) for the registration wait, MCTL_BRIDGE_AUTOSTART_DEADLINE_S (see above),
-MCTL_BRIDGE_AUTOSTART_LOG (~/Library/Logs/mctl-bridge/slot-autostart.log), MCTL_BRIDGE_AUTOSTART_LOG_MAX
+MCTL_BRIDGE_AUTOSTART_CONFIRM_DEV_CHANNELS (0: never press), MCTL_BRIDGE_AUTOSTART_LOG (~/Library/Logs/mctl-bridge/slot-autostart.log), MCTL_BRIDGE_AUTOSTART_LOG_MAX
 (1048576 bytes, one rotated copy). Test seams: MCTL_BRIDGE_CLI, MCTL_BRIDGE_SLOT_SH.
 Logs hold slot names, ages, task counts and prompt hashes only: no passwords, no prompt text, no paths.
 """
@@ -53,6 +63,7 @@ import importlib.util
 import json
 import math
 import os
+import re
 import shlex
 import signal
 import sys
@@ -103,6 +114,7 @@ class Run:
         # worst case: the bridge wait, then for every slot a start and a registration wait, plus a margin
         self.worst = self.tries * self.interval + nslots * (self.start_cap + self.reg_tries * self.interval) + MARGIN_S
         self.total = num("MCTL_BRIDGE_AUTOSTART_DEADLINE_S", str(self.worst), 1, 86400)
+        self.confirm = flag("MCTL_BRIDGE_AUTOSTART_CONFIRM_DEV_CHANNELS")
 
     # ---- time ----
     def remaining(self):
@@ -183,7 +195,9 @@ class Run:
             d = json.loads(out)
             if d["pending"] is True:
                 p = d.get("prompt") or {}
-                return ("pending", str(p.get("kind", "?"))[:20], str(d.get("hash") or "?")[:12])
+                detail = p.get("detail")
+                detail = tuple(str(x) for x in detail) if isinstance(detail, list) else ()
+                return ("pending", str(p.get("kind", "?"))[:20], str(d.get("hash") or "?")[:12], detail)
             if d["pending"] is False:
                 return ("none",)
         except Exception:  # a timed-out or garbled read: UNKNOWN, never "no dialog". (Signals and the deadline are BaseException and pass.)
@@ -205,7 +219,43 @@ class Run:
         self.note(2)
         return 0
 
+    def held(self, slot):
+        return os.path.exists(os.path.join(self.home, "run", "slot-%s.hold" % slot))
+
+    def wait_registered(self):
+        for j in range(self.reg_tries):
+            try:
+                if self.sessions([self._slot])[self._slot][0] == "live":
+                    return True
+            except L.Unknown:
+                pass
+            self.pause()
+        return False
+
+    def confirm_dialog(self, slot, d):
+        """Enter on the development-channel warning, after a second read shows the same screen. True = pressed."""
+        if not self.confirm or d[0] != "pending" or d[1] != "dialog" or not is_dev_channel_dialog(d[3]):
+            return False
+        again = self.dialog(slot)
+        if again != d:
+            self.say("slot %s: the dialog changed or could not be read again; nothing was pressed" % slot)
+            return False
+        try:
+            rc, _ = L.run_cmd([self.slot_sh, "keys", slot, "\\r"], self.budget(20))
+        except L.Unknown:
+            if self.remaining() <= 0:
+                raise Deadline()
+            rc = 1
+        if rc != 0:
+            self.say("slot %s: pressing Enter on the development-channel dialog failed (slot.sh keys exited %s)" % (slot, rc))
+            return False
+        self.say("slot %s: confirmed the development-channel dialog hash=%s (Enter on option 1)" % (slot, d[2]))
+        return True
+
     def one(self, slot, repo):
+        self._slot = slot
+        if self.held(slot):
+            return self.say("slot %s held by run/slot-%s.hold: skipped, nothing started or pressed" % (slot, slot))
         try:
             states = self.sessions([slot])
         except L.Unknown as e:
@@ -236,14 +286,13 @@ class Run:
             if rc != 0:
                 self.say("slot %s start FAILED (slot.sh start exited %s)" % (slot, rc))
                 return self.note(1)
-        for j in range(self.reg_tries):
-            try:
-                if self.sessions([slot])[slot][0] == "live":
-                    return self.say("slot %s started and registered" % slot)
-            except L.Unknown:
-                pass
-            self.pause()
+        if self.wait_registered():
+            return self.say("slot %s started and registered" % slot)
         d = self.dialog(slot)
+        if self.confirm_dialog(slot, d):
+            if self.wait_registered():
+                return self.say("slot %s registered after the start dialog was confirmed" % slot)
+            d = self.dialog(slot)
         if d[0] == "pending":
             self.say("slot %s NEEDS-DIALOG kind=%s hash=%s: waiting for the orchestrator or the operator, nothing was pressed" % (slot, d[1], d[2]))
             self.note(3)
@@ -277,6 +326,27 @@ class Run:
             return False
         self.say("slot %s not live (%s): starting a fresh session" % (slot, det))
         return True
+
+
+def flag(name):
+    v = os.environ.get(name, "0").strip()
+    if v not in ("0", "1"):
+        raise ValueError("%s must be 0 or 1" % name)
+    return v == "1"
+
+
+DEV_TITLE = re.compile(r"Loading development channels", re.IGNORECASE)
+DEV_CHANNELS = re.compile(r"^Channels:\s*server:mctl-bridge\s*$")
+DEV_OPTION_1 = re.compile(r"^\u276f\s*1\.\s*I am using this for local development\s*$")
+
+
+def is_dev_channel_dialog(detail):
+    """The development-channel warning for our own channel only, with the cursor on option 1."""
+    lines = [l.strip() for l in detail]
+    return (any(DEV_TITLE.search(l) for l in lines)
+            and any(DEV_CHANNELS.match(l) for l in lines)
+            and not any(l.startswith("Channels:") and not DEV_CHANNELS.match(l) for l in lines)
+            and any(DEV_OPTION_1.match(l) for l in lines))
 
 
 def parse_slots(text):

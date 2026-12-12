@@ -47,7 +47,8 @@ interface Box {
 //   after.json         what it prints once one `slot.sh start` has run; after2.json after two
 //   tasks.json         what `tasks` prints (default: nothing open); tasks.fail makes it exit 1
 //   running            slots `slot.sh status` reports as running (others: absent, exit 3); status.fail: exit 1
-//   prompt.json        what `slot.sh prompt` prints
+//   prompt.json        what `slot.sh prompt` prints; prompt2.json from the second read on
+//   afterkeys.json     what `sessions` prints once `slot.sh keys` has run
 function box(files: Record<string, string>, startRc = 0): Box {
   const dir = fs.mkdtempSync(path.join(tmp, "b-"));
   for (const [f, body] of Object.entries(files)) fs.writeFileSync(path.join(dir, f), body);
@@ -66,7 +67,8 @@ fi
 [ -e $D/sessions.hang ] && sleep 60
 [ -e $D/sessions.fail ] && exit 1
 n=$(grep -c '^slot.sh start' $D/calls)
-if [ "$n" -ge 2 ] && [ -e $D/after2.json ]; then cat $D/after2.json
+if grep -q '^slot.sh keys' $D/calls 2>/dev/null && [ -e $D/afterkeys.json ]; then cat $D/afterkeys.json
+elif [ "$n" -ge 2 ] && [ -e $D/after2.json ]; then cat $D/after2.json
 elif [ "$n" -ge 1 ] && [ -e $D/after.json ]; then cat $D/after.json
 else cat $D/sessions.json; fi`);
   const slotSh = sh("slot.sh", `echo "slot.sh $*" >> $D/calls
@@ -76,7 +78,9 @@ case "$1" in
     if grep -qx "$2" $D/running 2>/dev/null; then echo running; exit 0; fi
     echo absent; exit 3 ;;
   start) [ -e $D/start.sleep ] && sleep $(cat $D/start.sleep); [ ${startRc} -eq 0 ] && touch $D/started; exit ${startRc} ;;
-  prompt) cat $D/prompt.json 2>/dev/null || exit 1 ;;
+  prompt)
+    if [ -e $D/prompt2.json ] && [ "$(grep -c '^slot.sh prompt' $D/calls)" -ge 2 ]; then cat $D/prompt2.json; exit 0; fi
+    cat $D/prompt.json 2>/dev/null || exit 1 ;;
   *) exit 0 ;;
 esac`);
   return {
@@ -359,6 +363,87 @@ describe("autostart", () => {
     });
   });
 
+  describe("the development-channel dialog is confirmed, nothing else is", () => {
+    const devDetail = (o: { channels?: string; cursor?: number } = {}) => [
+      "WARNING: Loading development channels",
+      "--dangerously-load-development-channels is for local channel development only.",
+      `Channels: ${o.channels ?? "server:mctl-bridge"}`,
+      (o.cursor ?? 1) === 1 ? "\u276f 1. I am using this for local development" : "1. I am using this for local development",
+      (o.cursor ?? 1) === 2 ? "\u276f 2. Exit" : "2. Exit",
+      "enter to confirm \u00b7 esc to cancel",
+    ];
+    const pending = (detail: string[], kind = "dialog") => JSON.stringify({ pending: true, prompt: { kind, question: null, options: [], detail }, hash: "34c6040abf19" });
+    const files = (prompt: string, extra: Record<string, string> = {}) => ({ "sessions.json": sessions([dead("a"), slot("b")]), running: "a\n", "prompt.json": prompt, "afterkeys.json": sessions([slot("a"), slot("b")]), ...extra });
+    const keys = (b: Box) => b.calls().filter((c) => c.startsWith("slot.sh keys"));
+    const on = { MCTL_BRIDGE_AUTOSTART_CONFIRM_DEV_CHANNELS: "1" };
+
+    test("enabled: Enter once on the dev-channel dialog of a running, unregistered slot; it registers, exit 0", () => {
+      const b = box(files(pending(devDetail())));
+      const r = run(AUTOSTART, { ...b.env, ...on });
+      // the fake logs with sh's echo, which turns the literal \\r argument into a carriage return
+      expect(keys(b).map((c) => c.trim())).toEqual(["slot.sh keys a"]);
+      expect(r.out).toContain("slot a: confirmed the development-channel dialog");
+      expect(r.out).toContain("slot a registered after the start dialog was confirmed");
+      expect(r.code).toBe(0);
+    });
+
+    test("disabled by default: the same dialog is NEEDS-DIALOG, nothing pressed", () => {
+      const b = box(files(pending(devDetail())));
+      const r = run(AUTOSTART, b.env);
+      expect(keys(b)).toEqual([]);
+      expect(r.code).toBe(3);
+    });
+
+    test("a permission prompt is never answered, even with dev-channel words in it", () => {
+      const b = box(files(pending(devDetail(), "permission")));
+      const r = run(AUTOSTART, { ...b.env, ...on });
+      expect(keys(b)).toEqual([]);
+      expect(r.code).toBe(3);
+    });
+
+    test("cursor on Exit, or another channel listed: nothing pressed", () => {
+      for (const d of [devDetail({ cursor: 2 }), devDetail({ channels: "server:someone-else" })]) {
+        const b = box(files(pending(d)));
+        const r = run(AUTOSTART, { ...b.env, ...on });
+        expect(keys(b)).toEqual([]);
+        expect(r.code).toBe(3);
+      }
+    });
+
+    test("another dialog (folder trust) is left to the operator", () => {
+      const b = box(files(pending(["Quick safety check: is this a project you trust?", "\u276f 1. Yes, I trust this folder", "enter to confirm"])));
+      const r = run(AUTOSTART, { ...b.env, ...on });
+      expect(keys(b)).toEqual([]);
+      expect(r.code).toBe(3);
+    });
+
+    test("the screen changed between the two reads: nothing pressed", () => {
+      const b = box(files(pending(devDetail()), { "prompt2.json": pending(devDetail({ cursor: 2 })) }));
+      const r = run(AUTOSTART, { ...b.env, ...on });
+      expect(keys(b)).toEqual([]);
+      expect(r.out).toContain("the dialog changed or could not be read again");
+    });
+
+    test("a bad flag value is a configuration error (exit 2), nothing touched", () => {
+      const b = box(files(pending(devDetail())));
+      const r = run(AUTOSTART, { ...b.env, MCTL_BRIDGE_AUTOSTART_CONFIRM_DEV_CHANNELS: "yes" });
+      expect(r.code).toBe(2);
+      expect(b.calls()).toEqual([]);
+    });
+  });
+
+  describe("a hold file keeps a slot the operator stopped down", () => {
+    test("held slot: skipped, not started, nothing pressed; the other slot is still handled", () => {
+      const b = box({ "sessions.json": sessions([dead("a"), dead("b")]), "after.json": sessions([dead("a"), slot("b")]) });
+      fs.mkdirSync(path.join(b.dir, "H", "run"), { recursive: true });
+      fs.writeFileSync(path.join(b.dir, "H", "run", "slot-a.hold"), "stopped by hand\n");
+      const r = run(AUTOSTART, b.env);
+      expect(r.out).toContain("slot a held by run/slot-a.hold");
+      expect(b.calls().filter((c) => c.startsWith("slot.sh start"))).toEqual(["slot.sh start b /work/b"]);
+      expect(r.code).toBe(0);
+    });
+  });
+
   describe("queued tasks are cancelled by a new registration: do not start over them", () => {
     const queued = (slotName: string) => JSON.stringify({ ok: true, open: [{ id: "t-1", kind: "task", state: "queued", slot: slotName }] });
 
@@ -386,23 +471,26 @@ describe("autostart", () => {
     });
   });
 
-  test("the start dialog: stops at needs-dialog, exit 3, never presses a key", () => {
+  test("any other start dialog: stops at needs-dialog, exit 3, never presses a key (even with confirming on)", () => {
     const b = box({
       "sessions.json": sessions([dead("a"), slot("b")]),
       "prompt.json": JSON.stringify({ pending: true, prompt: { kind: "dialog", detail: ["secret-looking text"] }, hash: "0123456789ab" }),
     });
-    const r = run(AUTOSTART, b.env);
+    const r = run(AUTOSTART, { ...b.env, MCTL_BRIDGE_AUTOSTART_CONFIRM_DEV_CHANNELS: "1" });
     expect(r.code).toBe(3);
     expect(r.out).toContain("slot a NEEDS-DIALOG kind=dialog hash=0123456789ab");
     expect(r.out).not.toContain("secret-looking");
     expect(b.calls().some((c) => c.startsWith("slot.sh keys"))).toBe(false);
-    expect(fs.readFileSync(path.join(OPS, "slot-autostart.py"), "utf8")).not.toMatch(/"keys"/);
+    // the only key the script can send is Enter, from one place
+    expect(fs.readFileSync(path.join(OPS, "slot-autostart.py"), "utf8").match(/"keys"/g)).toHaveLength(1);
   });
 
-  test("the launchd template is boot-only: RunAtLoad, no StartInterval, no KeepAlive", () => {
+  test("the launchd template: at load and every 5 minutes, never KeepAlive; dev-channel confirming on", () => {
     const plist = fs.readFileSync(path.join(OPS, "com.mctl.bridge-slot-autostart.plist"), "utf8");
     expect(plist).toContain("<key>RunAtLoad</key><true/>");
-    expect(plist).not.toMatch(/StartInterval|KeepAlive|StartCalendarInterval|WatchPaths/);
+    expect(plist).toContain("<key>StartInterval</key><integer>300</integer>");
+    expect(plist).not.toMatch(/KeepAlive|StartCalendarInterval|WatchPaths/);
+    expect(plist).toContain("<key>MCTL_BRIDGE_AUTOSTART_CONFIRM_DEV_CHANNELS</key><string>1</string>");
   });
 
   test("a task queued after the first queue read is caught by the read right before the start", () => {

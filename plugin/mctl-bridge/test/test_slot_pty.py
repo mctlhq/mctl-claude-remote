@@ -117,6 +117,11 @@ elif mode == "single":
 elif mode == "dialog":
     W(" Quick safety check: is this a project you trust?\r\n")
     W(" \u276f No, exit\r\n   Yes, I trust this folder\r\n Enter to confirm \u00b7 Esc to cancel\r\n")
+elif mode == "devchannels":
+    # Claude Code 2.1.3xx: the development-channel warning, footer in lower case
+    W(" WARNING: Loading development channels\r\n")
+    W(" Channels: server:mctl-bridge\r\n")
+    W(" \u276f 1. I am using this for local development\r\n   2. Exit\r\n enter to confirm \u00b7 esc to cancel\r\n")
 elif mode == "bare":
     # sequences with NO parameter, which a real TUI sends most (ESC[K, ESC[A, ESC[H, ESC 7 / ESC 8)
     W("old text here\r\x1b[Knew\r\n")                      # erase to end of line, then rewrite
@@ -331,6 +336,13 @@ class RenderedScreen(unittest.TestCase):
         p = self.prompt()["prompt"]
         self.assertEqual(p["kind"], "dialog")
         self.assertIn("Yes, I trust this folder", "\n".join(p["detail"]))
+
+    def test_a_lower_case_footer_dialog_is_pending(self):
+        self.start("devchannels")
+        self.assertTrue(wait_for(lambda: self.prompt()["pending"]))
+        p = self.prompt()["prompt"]
+        self.assertEqual(p["kind"], "dialog")
+        self.assertIn("Loading development channels", "\n".join(p["detail"]))
 
     def test_a_question_with_a_single_numbered_line_is_not_a_permission_prompt(self):
         self.start("single")
