@@ -256,7 +256,8 @@ def serve(d, argv):
     srv = socket.socket(socket.AF_UNIX); old = os.umask(0o177); srv.bind(path); os.umask(old)
     srv.listen(64)  # a burst of clients must queue, not be refused (macOS refuses past the backlog)
     buf = b""; alive = True; died_at = None
-    screen = Screen(); last_out = time.time(); last_key = 0.0
+    screen = Screen(); last_out = time.time()
+    keyed = False  # anyone (operator, lead) typed into this slot: `confirm` steps back for good
     GRACE = 300  # keep serving this long after the child ends, so `show` can read the tail
     mine = os.stat(path).st_ino
     def reap(reaped=False):
@@ -331,17 +332,20 @@ def serve(d, argv):
                         absorb(data)
                     if gone or child_exited():
                         reap(); c.sendall(b"dead"); continue  # the cached screen is not the screen
-                    # A key the child has not reacted to yet may change the screen after this check:
-                    # no Enter within CONFIRM_QUIET_S of any key or any output.
-                    if time.time() - max(last_out, last_key) < CONFIRM_QUIET_S:
+                    # The start dialog comes before anyone types. Once a key was written, the child may
+                    # still be reacting to it however long that takes, so `confirm` never presses again
+                    # on this host: the person who typed owns the slot.
+                    if keyed:
+                        c.sendall(b"touched"); continue
+                    if time.time() - last_out < CONFIRM_QUIET_S:  # the screen is still being drawn
                         c.sendall(b"changed"); continue
                     vis = screen.visible(); full = screen.lines()
                     back = full[:-len(vis)] if len(full) > len(vis) and full[-len(vis):] == vis else []
                     now = prompt_hash(find_prompt(vis, back))
-                    if now is not None and now == h:
+                    if now is not None and now == h and time.time() <= exp:  # expiry again, right at the key
                         os.write(fd, b"\r"); c.sendall(b"pressed")
                     else: c.sendall(b"changed")
-            elif cmd == b"K" and alive: os.write(fd, arg); last_key = time.time(); c.sendall(b"ok")
+            elif cmd == b"K" and alive: os.write(fd, arg); keyed = True; c.sendall(b"ok")
             elif cmd == b"K": c.sendall(b"dead")
             elif cmd == b"P": c.sendall(b"alive" if alive else b"dead")
             elif cmd == b"S": c.sendall(buf)
@@ -417,7 +421,7 @@ def main():
         try: reply = call(sys.argv[2], b"C" + ("%s %.3f" % (h, exp)).encode(), timeout=CONFIRM_TTL_S)
         except OSError as e: sys.exit(f"confirm UNKNOWN ({e.__class__.__name__})")
         if reply == b"pressed": print("pressed"); sys.exit(0)
-        if reply in (b"changed", b"expired"): print("changed"); sys.exit(4)
+        if reply in (b"changed", b"expired", b"touched"): print(reply.decode()); sys.exit(4)
         sys.exit("confirm UNKNOWN (unexpected answer)")
     elif cmd == "show":
         lines = [l for l in query(sys.argv[2], b"R").decode("utf-8", "replace").split("\n") if l.strip()]

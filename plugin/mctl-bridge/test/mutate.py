@@ -444,7 +444,7 @@ M=[
  ("pty: the command is cut at the wrong rule", PTY, 'while j >= 0 and not SOLID.search(lines[j]): j -= 1', 'j = max(i - 1, 0)', 1),
  ("pty: dialogs without options are not pending", PTY, 'FOOTER = re.compile(r"enter to confirm|esc to cancel|press enter to continue", re.IGNORECASE)', 'FOOTER = re.compile(r"NEVERMATCHES")', 1),
  ("pty: confirm refuses a screen that is still being drawn", PTY, '                    if time.time() - last_out < CONFIRM_QUIET_S:', '                    if False:', 1),
- ("pty: confirm refuses right after an operator key", PTY, 'max(last_out, last_key)', 'last_out', 1),
+ ("pty: confirm never presses on a slot someone typed into", PTY, '                    if keyed:\n', '                    if False:\n', 1),
  ("pty: an expired confirm request is refused", PTY, '                elif time.time() > exp:', '                elif False:', 1),
  ("pty: a lower-case dialog footer is still a dialog", PTY, 'FOOTER = re.compile(r"enter to confirm|esc to cancel|press enter to continue", re.IGNORECASE)', 'FOOTER = re.compile(r"Enter to confirm|Esc to cancel|Press Enter to continue")', 1),
  ("pty: idle time is not measured", PTY, '"idle_s": round(time.time() - last_out, 1)', '"idle_s": 0.0', 1),

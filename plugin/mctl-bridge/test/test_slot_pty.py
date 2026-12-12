@@ -385,18 +385,7 @@ class RenderedScreen(unittest.TestCase):
         time.sleep(0.5)
         self.assertNotIn("GOT-KEYS", run("show", self.d, "50").stdout, "Enter sent on a screen that was still moving")
 
-    def test_confirm_takes_in_pending_output_and_refuses_a_moving_screen(self):
-        self.start("devchannels")
-        self.assertTrue(wait_for(lambda: self.prompt()["pending"]))
-        h = self.prompt()["hash"]
-        time.sleep(1.3)
-        run("keys", self.d, "x")  # the echo of this key is output the host has not read yet
-        r = run("confirm", self.d, h)
-        self.assertEqual((r.returncode, r.stdout.strip()), (4, "changed"))
-        time.sleep(0.5)
-        self.assertNotIn("GOT-KEYS", run("show", self.d, "50").stdout, "Enter sent on a screen that was still moving")
-
-    def test_confirm_refuses_right_after_an_operator_key(self):
+    def test_confirm_never_presses_on_a_slot_someone_typed_into(self):
         self.start("devnoecho")
         self.assertTrue(wait_for(lambda: self.prompt()["pending"]))
         h = self.prompt()["hash"]
@@ -406,7 +395,10 @@ class RenderedScreen(unittest.TestCase):
         s_ = socket.socket(socket.AF_UNIX); s_.connect(os.path.join(self.d, "ctl.sock"))
         s_.sendall(b"Kx"); s_.shutdown(socket.SHUT_WR); s_.recv(16); s_.close()
         r = run("confirm", self.d, h)
-        self.assertEqual((r.returncode, r.stdout.strip()), (4, "changed"))
+        self.assertEqual((r.returncode, r.stdout.strip()), (4, "touched"))
+        time.sleep(3)  # however long the child takes: still never
+        r = run("confirm", self.d, h)
+        self.assertEqual((r.returncode, r.stdout.strip()), (4, "touched"))
         time.sleep(0.5)
         self.assertNotIn("GOT-KEYS", run("show", self.d, "50").stdout)
 

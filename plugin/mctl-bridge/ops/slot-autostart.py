@@ -32,8 +32,9 @@ banner): kind "dialog", a line "Loading development channels", the channel line 
 "server:mctl-bridge", and the cursor on option 1 "I am using this for local development". A permission
 prompt (kind "permission") or any other dialog is never answered. The key is sent by `slot.sh confirm`,
 which checks on the pty host, in the same request, that the screen still shows the validated prompt
-(same hash): a changed screen means no key; an unclear answer (an old host without the command
-included) is UNKNOWN, exit 2, no key. Anything else stays with the orchestrator or the
+(same hash), that nobody has typed into the slot since it started, and that the request has not
+expired: otherwise no key. An unclear answer is UNKNOWN, exit 2: the Enter may or may not have been
+delivered. A host started before this change does not know `confirm` and is never pressed. Anything else stays with the orchestrator or the
 operator: when the slot has not registered and a dialog is waiting, the status line says NEEDS-DIALOG (kind and hash only) and the exit is 3.
 
 Since 2026-12-12 launchd also runs it every 5 minutes (StartInterval), not only at load: on 11.12 the
@@ -265,7 +266,8 @@ class Run:
         (`slot.sh confirm <slot> <hash>`): the host presses only if the prompt on screen still has the
         hash of the screen validated here, so nothing (an operator's key, a permission prompt) can come
         in between. Returns "pressed", "skip" (not this dialog, or the screen changed: nothing pressed)
-        or "unknown" (the host's answer could not be read: nothing pressed, exit 2)."""
+        or "unknown" (the host's answer could not be read, exit 2: the host writes Enter before it
+        answers, so the Enter may or may not have been delivered)."""
         if not self.confirm or d[0] != "pending" or d[1] != "dialog" or not is_dev_channel_dialog(d[3]):
             return "skip"
         if self.hold_stop(slot):
@@ -279,8 +281,11 @@ class Run:
         if rc == 0 and out.strip() == "pressed":
             self.say("slot %s: confirmed the development-channel dialog hash=%s (Enter on option 1)" % (slot, d[2]))
             return "pressed"
-        if rc == 4 and out.strip() == "changed":
+        if rc == 4 and out.strip() in ("changed", "expired"):
             self.say("slot %s: the screen changed before the key; nothing was pressed" % slot)
+            return "skip"
+        if rc == 4 and out.strip() == "touched":
+            self.say("slot %s: someone has typed into this slot; autostart does not press keys there" % slot)
             return "skip"
         self.say("UNKNOWN slot %s: the confirm call gave no clear answer (exit %s); Enter may or may not have been delivered" % (slot, rc))
         self.note(2)

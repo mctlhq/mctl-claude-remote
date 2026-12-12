@@ -83,6 +83,7 @@ case "$1" in
   confirm)
     [ -e $D/confirm.fail ] && exit 1
     [ -e $D/confirm.changed ] && { echo changed; exit 4; }
+    [ -e $D/confirm.touched ] && { echo touched; exit 4; }
     [ -e $D/confirm.breaks-bridge ] && touch $D/sessions.fail
     echo pressed; touch $D/pressed; exit 0 ;;
   prompt)
@@ -429,6 +430,14 @@ describe("autostart", () => {
       const r = run(AUTOSTART, { ...b.env, ...on });
       expect(fs.existsSync(path.join(b.dir, "pressed"))).toBe(false);
       expect(r.out).toContain("the screen changed before the key; nothing was pressed");
+      expect(r.code).toBe(3);
+    });
+
+    test("a slot someone typed into is left to them: nothing pressed, the dialog reported", () => {
+      const b = box(files(pending(devDetail()), { "confirm.touched": "" }));
+      const r = run(AUTOSTART, { ...b.env, ...on });
+      expect(fs.existsSync(path.join(b.dir, "pressed"))).toBe(false);
+      expect(r.out).toContain("someone has typed into this slot");
       expect(r.code).toBe(3);
     });
 
@@ -823,8 +832,7 @@ describe("slot.sh status and start's process check", () => {
     });
 
     test("hold writes the file and returns only once no autostart run holds the lock", () => {
-      const { env: env0 } = sandbox(3);
-      const env = { ...env0, MCTL_BRIDGE_HOLD_TTL_WAIT_S: "0" };
+      const { env } = sandbox(3);
       const run_ = path.join(env.MCTL_BRIDGE_HOME!, "run");
       fs.mkdirSync(run_, { recursive: true });
       const lock = path.join(run_, "slot-autostart.lock");
@@ -835,7 +843,7 @@ describe("slot.sh status and start's process check", () => {
       Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 300);
       const r = sh(["hold", "a"], env);
       expect(r.status).toBe(0);
-      expect(Date.now() - t0).toBeGreaterThanOrEqual(1500); // it waited for the run
+      expect(Date.now() - t0).toBeGreaterThanOrEqual(1500 + 6000); // it waited for the run, then out the confirm expiry
       expect(fs.existsSync(path.join(run_, "slot-a.hold"))).toBe(true);
       holder.kill();
       // a run that does not finish in time: hold is written, the command fails loudly
@@ -846,7 +854,7 @@ describe("slot.sh status and start's process check", () => {
       expect(r2.status).toBe(1);
       expect(r2.stderr).toContain("did not finish in time");
       expect(fs.existsSync(path.join(run_, "slot-b.hold"))).toBe(true);
-    });
+    }, 40_000);
 
     test("start refuses when it cannot tell whether the slot runs, and when it runs", () => {
       const unknown = sandbox(1);

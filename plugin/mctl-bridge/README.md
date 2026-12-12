@@ -349,7 +349,8 @@ through `slot.sh confirm <slot> <hash>`: the pty host checks, within the same re
 screen still has the hash autostart validated, and only then writes Enter. The host serves one request at a
 time and reads no output meanwhile, so neither an operator's key nor a new permission prompt can come in
 between. Before comparing, the host takes in any output the child already wrote, and it refuses a
-screen with output in the last second (`CONFIRM_QUIET_S`). A changed or moving screen, or a key typed into the slot in the last second, means no key. A request
+screen with output in the last second (`CONFIRM_QUIET_S`). A changed or moving screen means no key, and once anyone has typed into the slot (`slot.sh keys`) the
+host never presses there again: the child may still be reacting to that key, however long it takes. A request
 older than `CONFIRM_TTL_S` (5 s) is refused, so one left queued at a busy host never acts late. An
 unclear answer is UNKNOWN, exit 2: the Enter may or may not have been delivered (the host writes it
 before it answers), so check the slot. Slot hosts started before this change answer `confirm` with

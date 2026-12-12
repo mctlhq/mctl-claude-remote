@@ -326,7 +326,7 @@ RUN
 signal.alarm(int(sys.argv[2]))
 fd=os.open(sys.argv[1],os.O_RDWR|os.O_CREAT,0o600); fcntl.flock(fd,fcntl.LOCK_EX)' "$H/run/slot-autostart.lock" "${MCTL_BRIDGE_HOLD_WAIT_S:-900}" \
       || { echo "slot $s: hold written, but a running autostart did not finish in time; check its log before stopping" >&2; exit 1; }
-    sleep ${MCTL_BRIDGE_HOLD_TTL_WAIT_S:-6}  # a confirm request the finished run left queued at a busy host expires after CONFIRM_TTL_S (5 s)
+    sleep 6  # a confirm request the finished run left queued at a busy host expires after CONFIRM_TTL_S (5 s); not tunable
     echo "slot $s held: autostart will not start or press it; remove $H/run/slot-$s.hold to release"
     ;;
   confirm)  # Enter only if the slot still shows the prompt with this hash (checked atomically on the host): 0 pressed, 4 changed, else UNKNOWN
