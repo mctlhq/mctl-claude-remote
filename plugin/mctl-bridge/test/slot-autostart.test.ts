@@ -823,7 +823,8 @@ describe("slot.sh status and start's process check", () => {
     });
 
     test("hold writes the file and returns only once no autostart run holds the lock", () => {
-      const { env } = sandbox(3);
+      const { env: env0 } = sandbox(3);
+      const env = { ...env0, MCTL_BRIDGE_HOLD_TTL_WAIT_S: "0" };
       const run_ = path.join(env.MCTL_BRIDGE_HOME!, "run");
       fs.mkdirSync(run_, { recursive: true });
       const lock = path.join(run_, "slot-autostart.lock");

@@ -122,6 +122,12 @@ elif mode == "devchannels":
     W(" WARNING: Loading development channels\r\n")
     W(" Channels: server:mctl-bridge\r\n")
     W(" \u276f 1. I am using this for local development\r\n   2. Exit\r\n enter to confirm \u00b7 esc to cancel\r\n")
+elif mode == "devnoecho":
+    # the same dialog on a terminal that does not echo: a typed key leaves the screen as it was
+    import termios
+    a = termios.tcgetattr(0); a[3] &= ~termios.ECHO; termios.tcsetattr(0, termios.TCSANOW, a)
+    W(" WARNING: Loading development channels\r\n Channels: server:mctl-bridge\r\n")
+    W(" \u276f 1. I am using this for local development\r\n   2. Exit\r\n enter to confirm \u00b7 esc to cancel\r\n")
 elif mode == "devbusy":
     # the same dialog, but the TUI keeps redrawing without changing a visible cell (cursor save/restore)
     import threading
@@ -389,6 +395,32 @@ class RenderedScreen(unittest.TestCase):
         self.assertEqual((r.returncode, r.stdout.strip()), (4, "changed"))
         time.sleep(0.5)
         self.assertNotIn("GOT-KEYS", run("show", self.d, "50").stdout, "Enter sent on a screen that was still moving")
+
+    def test_confirm_refuses_right_after_an_operator_key(self):
+        self.start("devnoecho")
+        self.assertTrue(wait_for(lambda: self.prompt()["pending"]))
+        h = self.prompt()["hash"]
+        time.sleep(1.3)
+        import socket
+        # a key that produces no output at all (the child may not have reacted yet), then confirm at once
+        s_ = socket.socket(socket.AF_UNIX); s_.connect(os.path.join(self.d, "ctl.sock"))
+        s_.sendall(b"Kx"); s_.shutdown(socket.SHUT_WR); s_.recv(16); s_.close()
+        r = run("confirm", self.d, h)
+        self.assertEqual((r.returncode, r.stdout.strip()), (4, "changed"))
+        time.sleep(0.5)
+        self.assertNotIn("GOT-KEYS", run("show", self.d, "50").stdout)
+
+    def test_an_expired_confirm_request_is_refused(self):
+        import socket
+        self.start("devchannels")
+        self.assertTrue(wait_for(lambda: self.prompt()["pending"]))
+        h = self.prompt()["hash"]
+        time.sleep(1.3)
+        s_ = socket.socket(socket.AF_UNIX); s_.connect(os.path.join(self.d, "ctl.sock"))
+        s_.sendall(("C%s %.3f" % (h, time.time() - 1)).encode()); s_.shutdown(socket.SHUT_WR)
+        self.assertEqual(s_.recv(16), b"expired"); s_.close()
+        time.sleep(0.5)
+        self.assertNotIn("GOT-KEYS", run("show", self.d, "50").stdout, "a late request pressed Enter")
 
     def test_confirm_on_a_dead_host_or_a_bad_hash_is_not_pressed(self):
         self.assertNotEqual(run("confirm", self.d, "0123456789ab").returncode, 0)  # no host at all

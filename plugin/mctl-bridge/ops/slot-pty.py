@@ -174,7 +174,8 @@ DASHED = re.compile(r"^[\s╌┄┈─━│]*$")
 QUESTION = re.compile(r"^\s*(?:Do you want to|Would you like to|Allow)\b.*\?\s*$")
 OPTION = re.compile(r"^\s*[❯>]?\s*(\d+)\.\s+(\S.*?)\s*$")
 BACK_LIMIT = 400  # scrollback lines a prompt box may extend above the screen
-CONFIRM_QUIET_S = 1.0  # `confirm` presses only on a screen with no output for this long
+CONFIRM_QUIET_S = 1.0  # `confirm` presses only after this long with no output and no key
+CONFIRM_TTL_S = 5     # a `confirm` request older than this is refused (see `slot.sh hold`)
 # Case-insensitive: Claude Code 2.1.3xx writes "enter to confirm · esc to cancel" in lower case. With the
 # old case-sensitive match the development-channel dialog went unseen on 2026-12-11 and two slots sat at
 # it for 23 hours while every reader reported "no dialog".
@@ -255,7 +256,7 @@ def serve(d, argv):
     srv = socket.socket(socket.AF_UNIX); old = os.umask(0o177); srv.bind(path); os.umask(old)
     srv.listen(64)  # a burst of clients must queue, not be refused (macOS refuses past the backlog)
     buf = b""; alive = True; died_at = None
-    screen = Screen(); last_out = time.time()
+    screen = Screen(); last_out = time.time(); last_key = 0.0
     GRACE = 300  # keep serving this long after the child ends, so `show` can read the tail
     mine = os.stat(path).st_ino
     def reap(reaped=False):
@@ -309,26 +310,38 @@ def serve(d, argv):
                 # Enter only if the screen still shows the prompt with this hash. The host serves one
                 # request at a time and reads no pty output meanwhile, so nothing can change the screen
                 # (or slip a key in) between this check and the write.
+                try:
+                    h, exp = arg.decode().split()
+                    exp = float(exp)
+                except ValueError:
+                    c.sendall(b"bad"); continue
                 if not alive: c.sendall(b"dead")
+                elif time.time() > exp:
+                    c.sendall(b"expired")  # the caller gave up on this request: never act on it late
                 else:
                     # First take in whatever the child already wrote (an operator key handled earlier may
                     # have changed the screen without the host having read it yet), then require a quiet
                     # screen: output in the last CONFIRM_QUIET_S means the TUI is still moving: no key.
+                    gone = False
                     for _ in range(64):
                         if not select.select([fd], [], [], 0)[0]: break
                         try: data = os.read(fd, 65536)
-                        except OSError: break
-                        if not data: break
+                        except OSError: data = b""
+                        if not data: gone = True; break
                         absorb(data)
-                    if time.time() - last_out < CONFIRM_QUIET_S:
+                    if gone or child_exited():
+                        reap(); c.sendall(b"dead"); continue  # the cached screen is not the screen
+                    # A key the child has not reacted to yet may change the screen after this check:
+                    # no Enter within CONFIRM_QUIET_S of any key or any output.
+                    if time.time() - max(last_out, last_key) < CONFIRM_QUIET_S:
                         c.sendall(b"changed"); continue
                     vis = screen.visible(); full = screen.lines()
                     back = full[:-len(vis)] if len(full) > len(vis) and full[-len(vis):] == vis else []
                     now = prompt_hash(find_prompt(vis, back))
-                    if now is not None and now.encode() == arg.strip():
+                    if now is not None and now == h:
                         os.write(fd, b"\r"); c.sendall(b"pressed")
                     else: c.sendall(b"changed")
-            elif cmd == b"K" and alive: os.write(fd, arg); c.sendall(b"ok")
+            elif cmd == b"K" and alive: os.write(fd, arg); last_key = time.time(); c.sendall(b"ok")
             elif cmd == b"K": c.sendall(b"dead")
             elif cmd == b"P": c.sendall(b"alive" if alive else b"dead")
             elif cmd == b"S": c.sendall(buf)
@@ -400,10 +413,11 @@ def main():
         # shows something else (nothing pressed), 1 anything else (dead, an old host, no answer): UNKNOWN.
         h = sys.argv[3]
         if not re.fullmatch(r"[0-9a-f]{12}", h): sys.exit("bad hash")
-        try: reply = call(sys.argv[2], b"C" + h.encode())
+        exp = time.time() + CONFIRM_TTL_S
+        try: reply = call(sys.argv[2], b"C" + ("%s %.3f" % (h, exp)).encode(), timeout=CONFIRM_TTL_S)
         except OSError as e: sys.exit(f"confirm UNKNOWN ({e.__class__.__name__})")
         if reply == b"pressed": print("pressed"); sys.exit(0)
-        if reply == b"changed": print("changed"); sys.exit(4)
+        if reply in (b"changed", b"expired"): print("changed"); sys.exit(4)
         sys.exit("confirm UNKNOWN (unexpected answer)")
     elif cmd == "show":
         lines = [l for l in query(sys.argv[2], b"R").decode("utf-8", "replace").split("\n") if l.strip()]
