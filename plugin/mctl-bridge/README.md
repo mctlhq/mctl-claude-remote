@@ -306,9 +306,9 @@ both slots sat at that dialog for 23 hours. A run is idempotent and takes a lock
 `sessions` read. A slot stopped on purpose is kept down by a hold file `<bridge-dir>/run/slot-<name>.hold`
 (any content; delete it to let the slot come back). Use `slot.sh hold <name>` rather than writing it by
 hand: it writes the file and then waits for the autostart lock, so when it returns no run that checked
-before the file existed can still start or press; then `slot.sh stop`. A held slot is exit 1; the file is checked on entry
-and again right before a start and before the key, and a hold location that cannot be read is UNKNOWN
-(exit 2), or by leaving it out of `MCTL_BRIDGE_AUTOSTART_SLOTS` (`a=<repo dir> b=<repo dir>`, shell-style words, quote a dir that
+before the file existed can still start it; then `slot.sh stop`. A held slot is exit 1; the file is checked on entry
+and again right before a start, any entry holds (a dangling link too), and a hold location that cannot be read is
+UNKNOWN (exit 2). A slot can also be kept down by leaving it out of `MCTL_BRIDGE_AUTOSTART_SLOTS` (`a=<repo dir> b=<repo dir>`, shell-style words, quote a dir that
 has a space, nothing is globbed). Detecting a slot that dies later is the heartbeat check's job.
 
 Per slot, in order:
@@ -340,23 +340,9 @@ resets the slot's Valkey user (`ACL SETUSER`, `SADD slots-allowed`, `ACL SAVE`),
 files, and the new registration settles the dead session's other open tasks as `delivery_unknown`
 (for the operator to resolve) and resets the busy flag. The script itself never writes to Valkey.
 
-It presses at most one key, Enter, and only on the development-channel warning that every fresh start
-ends at, when `MCTL_BRIDGE_AUTOSTART_CONFIRM_DEV_CHANNELS=1` (the template sets it). The dialog is
-recognised by content, not by hash (the hash covers the whole screen and changes with every Claude Code
-wording or banner): kind `dialog`, a "Loading development channels" line, the channel line naming exactly
-`server:mctl-bridge`, and the cursor on option 1 "I am using this for local development". The key goes
-through `slot.sh confirm <slot> <hash>`: the pty host checks, within the same request, that the prompt on
-screen still has the hash autostart validated, and only then writes Enter. The host serves one request at a
-time and reads no output meanwhile, so neither an operator's key nor a new permission prompt can come in
-between. Before comparing, the host takes in any output the child already wrote, and it refuses a
-screen with output in the last second (`CONFIRM_QUIET_S`). A changed or moving screen means no key, and once anyone has typed into the slot (`slot.sh keys`) the
-host never presses there again: the child may still be reacting to that key, however long it takes. A request
-older than `CONFIRM_TTL_S` (5 s) is refused, so one left queued at a busy host never acts late. An
-unclear answer is UNKNOWN, exit 2: the Enter may or may not have been delivered (the host writes it
-before it answers), so check the slot. Slot hosts started before this change answer `confirm` with
-nothing, so they are never pressed until restarted. A permission prompt and any
-other dialog are never answered: the line says `NEEDS-DIALOG kind=... hash=...` (kind and hash, never the
-text) and the exit is 3, as before.
+It never presses a key. Every dialog, the development-channel warning a fresh start ends at included, stays
+with the orchestrator or the operator: the line says `NEEDS-DIALOG kind=... hash=...` (kind and hash, never
+the text) and the exit is 3. The waker notices the same pending dialog and nudges the orchestrator.
 
 `slot.sh prompt` matches a dialog footer case-insensitively since 2026-12-12: Claude Code 2.1.3xx writes
 "enter to confirm · esc to cancel" in lower case, and the old case-sensitive match reported such a screen as

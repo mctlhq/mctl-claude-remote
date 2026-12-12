@@ -122,22 +122,6 @@ elif mode == "devchannels":
     W(" WARNING: Loading development channels\r\n")
     W(" Channels: server:mctl-bridge\r\n")
     W(" \u276f 1. I am using this for local development\r\n   2. Exit\r\n enter to confirm \u00b7 esc to cancel\r\n")
-elif mode == "devnoecho":
-    # the same dialog on a terminal that does not echo: a typed key leaves the screen as it was
-    import termios
-    a = termios.tcgetattr(0); a[3] &= ~termios.ECHO; termios.tcsetattr(0, termios.TCSANOW, a)
-    W(" WARNING: Loading development channels\r\n Channels: server:mctl-bridge\r\n")
-    W(" \u276f 1. I am using this for local development\r\n   2. Exit\r\n enter to confirm \u00b7 esc to cancel\r\n")
-elif mode == "devbusy":
-    # the same dialog, but the TUI keeps redrawing without changing a visible cell (cursor save/restore)
-    import threading
-    W(" WARNING: Loading development channels\r\n Channels: server:mctl-bridge\r\n")
-    W(" \u276f 1. I am using this for local development\r\n   2. Exit\r\n enter to confirm \u00b7 esc to cancel\r\n")
-    sys.stdout.flush()
-    def tick():
-        for _ in range(100):
-            sys.stdout.write("\x1b7\x1b8"); sys.stdout.flush(); time.sleep(0.2)
-    threading.Thread(target=tick, daemon=True).start()
 elif mode == "bare":
     # sequences with NO parameter, which a real TUI sends most (ESC[K, ESC[A, ESC[H, ESC 7 / ESC 8)
     W("old text here\r\x1b[Knew\r\n")                      # erase to end of line, then rewrite
@@ -360,92 +344,16 @@ class RenderedScreen(unittest.TestCase):
         self.assertEqual(p["kind"], "dialog")
         self.assertIn("Loading development channels", "\n".join(p["detail"]))
 
-    def test_confirm_presses_enter_only_on_the_same_prompt(self):
-        self.start("devchannels")
-        self.assertTrue(wait_for(lambda: self.prompt()["pending"]))
-        h = self.prompt()["hash"]
-        time.sleep(1.3)  # confirm wants a screen quiet for a second
-        wrong = "0" * 12 if h != "0" * 12 else "1" * 12
-        r = run("confirm", self.d, wrong)
-        self.assertEqual((r.returncode, r.stdout.strip()), (4, "changed"))
-        time.sleep(0.5)
-        self.assertNotIn("GOT-KEYS", run("show", self.d, "50").stdout, "a mismatched hash sent a key")
-        r = run("confirm", self.d, h)
-        self.assertEqual((r.returncode, r.stdout.strip()), (0, "pressed"))
-        r = run("confirm", self.d, h)  # one Enter per host, however slowly the child takes the first
-        self.assertEqual((r.returncode, r.stdout.strip()), (4, "touched"))
-        self.assertTrue(wait_for(lambda: "GOT-KEYS" in run("show", self.d, "50").stdout), "Enter never reached the slot")
-
-    def test_confirm_refuses_a_screen_that_is_still_being_drawn(self):
-        self.start("devbusy")
-        self.assertTrue(wait_for(lambda: self.prompt()["pending"]))
-        h = self.prompt()["hash"]
-        time.sleep(1.3)
-        self.assertEqual(self.prompt()["hash"], h, "the redraws must not change the prompt itself")
-        r = run("confirm", self.d, h)
-        self.assertEqual((r.returncode, r.stdout.strip()), (4, "changed"))
-        time.sleep(0.5)
-        self.assertNotIn("GOT-KEYS", run("show", self.d, "50").stdout, "Enter sent on a screen that was still moving")
-
-    def test_confirm_never_presses_on_a_slot_someone_typed_into(self):
-        self.start("devnoecho")
-        self.assertTrue(wait_for(lambda: self.prompt()["pending"]))
-        h = self.prompt()["hash"]
-        time.sleep(1.3)
-        import socket
-        # a key that produces no output at all (the child may not have reacted yet), then confirm at once
-        s_ = socket.socket(socket.AF_UNIX); s_.connect(os.path.join(self.d, "ctl.sock"))
-        s_.sendall(b"Kx"); s_.shutdown(socket.SHUT_WR); s_.recv(16); s_.close()
-        r = run("confirm", self.d, h)
-        self.assertEqual((r.returncode, r.stdout.strip()), (4, "touched"))
-        time.sleep(3)  # however long the child takes: still never
-        r = run("confirm", self.d, h)
-        self.assertEqual((r.returncode, r.stdout.strip()), (4, "touched"))
-        time.sleep(0.5)
-        self.assertNotIn("GOT-KEYS", run("show", self.d, "50").stdout)
-
-    def test_an_expired_confirm_request_is_refused(self):
+    def test_a_key_request_cut_off_by_the_read_deadline_is_not_typed(self):
         import socket
         self.start("devchannels")
         self.assertTrue(wait_for(lambda: self.prompt()["pending"]))
-        h = self.prompt()["hash"]
-        time.sleep(1.3)
         s_ = socket.socket(socket.AF_UNIX); s_.connect(os.path.join(self.d, "ctl.sock"))
-        s_.sendall(("C%s %.3f" % (h, time.time() - 1)).encode()); s_.shutdown(socket.SHUT_WR)
-        self.assertEqual(s_.recv(16), b"expired"); s_.close()
-        for far in ("inf", "nan", "%.3f" % (time.time() + 60)):  # a caller cannot stretch the TTL
-            s_ = socket.socket(socket.AF_UNIX); s_.connect(os.path.join(self.d, "ctl.sock"))
-            s_.sendall(("C%s %s" % (h, far)).encode()); s_.shutdown(socket.SHUT_WR)
-            self.assertEqual(s_.recv(16), b"bad", far); s_.close()
-        time.sleep(0.5)
-        self.assertNotIn("GOT-KEYS", run("show", self.d, "50").stdout, "a late request pressed Enter")
-
-    def test_a_confirm_request_cut_off_by_the_read_timeout_is_not_acted_on(self):
-        import socket
-        self.start("devchannels")
-        self.assertTrue(wait_for(lambda: self.prompt()["pending"]))
-        h = self.prompt()["hash"]
-        time.sleep(1.3)
-        s_ = socket.socket(socket.AF_UNIX); s_.connect(os.path.join(self.d, "ctl.sock"))
-        s_.sendall(("C%s %.3f" % (h, time.time() + 4.5)).encode())  # valid expiry; never closes its write side
-        s_.settimeout(6)
-        self.assertEqual(s_.recv(16), b"bad"); s_.close()
-        time.sleep(0.5)
-        self.assertNotIn("GOT-KEYS", run("show", self.d, "50").stdout, "an incomplete request pressed Enter")
-        s_ = socket.socket(socket.AF_UNIX); s_.connect(os.path.join(self.d, "ctl.sock"))
-        s_.sendall(b"K\r")  # a key request that never completes is not typed either
+        s_.sendall(b"K\r")  # never closes its write side
         s_.settimeout(6)
         self.assertEqual(s_.recv(16), b"bad"); s_.close()
         time.sleep(0.5)
         self.assertNotIn("GOT-KEYS", run("show", self.d, "50").stdout, "an incomplete K request typed")
-
-    def test_confirm_on_a_dead_host_or_a_bad_hash_is_not_pressed(self):
-        self.assertNotEqual(run("confirm", self.d, "0123456789ab").returncode, 0)  # no host at all
-        self.start("devchannels")
-        self.assertTrue(wait_for(lambda: self.prompt()["pending"]))
-        self.assertNotEqual(run("confirm", self.d, "not-a-hash").returncode, 0)
-        time.sleep(0.5)
-        self.assertNotIn("GOT-KEYS", run("show", self.d, "50").stdout)
 
     def test_a_question_with_a_single_numbered_line_is_not_a_permission_prompt(self):
         self.start("single")

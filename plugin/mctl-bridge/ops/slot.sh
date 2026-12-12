@@ -15,7 +15,6 @@
 #   slot.sh state <slot>              JSON: alive, seconds since last output, prompt (not heartbeat)
 #   slot.sh keys <slot> <string>      type into the slot (printf escapes: \r = Enter)
 #   slot.sh hold <slot>               keep the slot down: autostart skips it (rm run/slot-<slot>.hold to release)
-#   slot.sh confirm <slot> <hash>     Enter, only if the prompt on screen still has this hash (atomic on the host)
 #   slot.sh list                      running slots
 #   slot.sh status <slot>             prints running (exit 0) or absent (exit 3); any other exit is
 #                                     UNKNOWN (cannot tell): never read that as "absent"
@@ -323,16 +322,12 @@ RUN
     mkdir -p "$H/run" || exit 1
     # an existing entry (file, link, anything) already holds: never write through it
     [[ -e "$H/run/slot-$s.hold" || -L "$H/run/slot-$s.hold" ]] || { set -o noclobber; print -r -- "held $(date -u +%FT%TZ)" > "$H/run/slot-$s.hold"; } || exit 1
-    # A run that checked the hold before it existed may still start or press: take its lock once.
+    # A run that checked the hold before it existed may still start it: take its lock once.
     /usr/bin/python3 -I -c 'import fcntl,os,sys,signal
 signal.alarm(int(sys.argv[2]))
 fd=os.open(sys.argv[1],os.O_RDWR|os.O_CREAT,0o600); fcntl.flock(fd,fcntl.LOCK_EX)' "$H/run/slot-autostart.lock" "${MCTL_BRIDGE_HOLD_WAIT_S:-900}" \
       || { echo "slot $s: hold written, but a running autostart did not finish in time; check its log before stopping" >&2; exit 1; }
-    sleep 6 || { echo "slot $s: hold written, but the wait for queued confirm requests was cut short; check the slot before stopping" >&2; exit 1; }  # a confirm request the finished run left queued at a busy host expires after CONFIRM_TTL_S (5 s); not tunable
-    echo "slot $s held: autostart will not start or press it; remove $H/run/slot-$s.hold to release"
-    ;;
-  confirm)  # Enter only if the slot still shows the prompt with this hash (checked atomically on the host): 0 pressed, 4 changed, else UNKNOWN
-    s=${1:?slot}; slotctx $s; as_ $PY -I $PTY confirm $D "${2:?hash}"
+    echo "slot $s held: autostart will not start it; remove $H/run/slot-$s.hold to release"
     ;;
   list) running ;;
   status)  # running (0) | absent (3) | UNKNOWN (anything else)
