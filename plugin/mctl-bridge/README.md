@@ -304,7 +304,9 @@ runs it at load (`RunAtLoad`) and **every 5 minutes** (`StartInterval` 300), nev
 2026-12-12 it was boot-only; on 2026-12-11 the one boot run gave up before the start dialog rendered, and
 both slots sat at that dialog for 23 hours. A run is idempotent and takes a lock, so a live slot costs one
 `sessions` read. A slot stopped on purpose is kept down by a hold file `<bridge-dir>/run/slot-<name>.hold`
-(any content; delete it to let the slot come back). A held slot is exit 1; the file is checked on entry
+(any content; delete it to let the slot come back). Use `slot.sh hold <name>` rather than writing it by
+hand: it writes the file and then waits for the autostart lock, so when it returns no run that checked
+before the file existed can still start or press; then `slot.sh stop`. A held slot is exit 1; the file is checked on entry
 and again right before a start and before the key, and a hold location that cannot be read is UNKNOWN
 (exit 2), or by leaving it out of `MCTL_BRIDGE_AUTOSTART_SLOTS` (`a=<repo dir> b=<repo dir>`, shell-style words, quote a dir that
 has a space, nothing is globbed). Detecting a slot that dies later is the heartbeat check's job.
@@ -346,7 +348,8 @@ wording or banner): kind `dialog`, a "Loading development channels" line, the ch
 through `slot.sh confirm <slot> <hash>`: the pty host checks, within the same request, that the prompt on
 screen still has the hash autostart validated, and only then writes Enter. The host serves one request at a
 time and reads no output meanwhile, so neither an operator's key nor a new permission prompt can come in
-between. A changed screen means no key; an unclear answer (an old host without `confirm` included) is
+between. Before comparing, the host takes in any output the child already wrote, and it refuses a
+screen with output in the last second (`CONFIRM_QUIET_S`). A changed or moving screen means no key; an unclear answer (an old host without `confirm` included) is
 UNKNOWN, exit 2, no key. Slot hosts started before this change answer `confirm` with nothing, so they are
 never pressed until restarted. A permission prompt and any
 other dialog are never answered: the line says `NEEDS-DIALOG kind=... hash=...` (kind and hash, never the

@@ -122,6 +122,16 @@ elif mode == "devchannels":
     W(" WARNING: Loading development channels\r\n")
     W(" Channels: server:mctl-bridge\r\n")
     W(" \u276f 1. I am using this for local development\r\n   2. Exit\r\n enter to confirm \u00b7 esc to cancel\r\n")
+elif mode == "devbusy":
+    # the same dialog, but the TUI keeps redrawing without changing a visible cell (cursor save/restore)
+    import threading
+    W(" WARNING: Loading development channels\r\n Channels: server:mctl-bridge\r\n")
+    W(" \u276f 1. I am using this for local development\r\n   2. Exit\r\n enter to confirm \u00b7 esc to cancel\r\n")
+    sys.stdout.flush()
+    def tick():
+        for _ in range(100):
+            sys.stdout.write("\x1b7\x1b8"); sys.stdout.flush(); time.sleep(0.2)
+    threading.Thread(target=tick, daemon=True).start()
 elif mode == "bare":
     # sequences with NO parameter, which a real TUI sends most (ESC[K, ESC[A, ESC[H, ESC 7 / ESC 8)
     W("old text here\r\x1b[Knew\r\n")                      # erase to end of line, then rewrite
@@ -348,6 +358,7 @@ class RenderedScreen(unittest.TestCase):
         self.start("devchannels")
         self.assertTrue(wait_for(lambda: self.prompt()["pending"]))
         h = self.prompt()["hash"]
+        time.sleep(1.3)  # confirm wants a screen quiet for a second
         wrong = "0" * 12 if h != "0" * 12 else "1" * 12
         r = run("confirm", self.d, wrong)
         self.assertEqual((r.returncode, r.stdout.strip()), (4, "changed"))
@@ -356,6 +367,28 @@ class RenderedScreen(unittest.TestCase):
         r = run("confirm", self.d, h)
         self.assertEqual((r.returncode, r.stdout.strip()), (0, "pressed"))
         self.assertTrue(wait_for(lambda: "GOT-KEYS" in run("show", self.d, "50").stdout), "Enter never reached the slot")
+
+    def test_confirm_refuses_a_screen_that_is_still_being_drawn(self):
+        self.start("devbusy")
+        self.assertTrue(wait_for(lambda: self.prompt()["pending"]))
+        h = self.prompt()["hash"]
+        time.sleep(1.3)
+        self.assertEqual(self.prompt()["hash"], h, "the redraws must not change the prompt itself")
+        r = run("confirm", self.d, h)
+        self.assertEqual((r.returncode, r.stdout.strip()), (4, "changed"))
+        time.sleep(0.5)
+        self.assertNotIn("GOT-KEYS", run("show", self.d, "50").stdout, "Enter sent on a screen that was still moving")
+
+    def test_confirm_takes_in_pending_output_and_refuses_a_moving_screen(self):
+        self.start("devchannels")
+        self.assertTrue(wait_for(lambda: self.prompt()["pending"]))
+        h = self.prompt()["hash"]
+        time.sleep(1.3)
+        run("keys", self.d, "x")  # the echo of this key is output the host has not read yet
+        r = run("confirm", self.d, h)
+        self.assertEqual((r.returncode, r.stdout.strip()), (4, "changed"))
+        time.sleep(0.5)
+        self.assertNotIn("GOT-KEYS", run("show", self.d, "50").stdout, "Enter sent on a screen that was still moving")
 
     def test_confirm_on_a_dead_host_or_a_bad_hash_is_not_pressed(self):
         self.assertNotEqual(run("confirm", self.d, "0123456789ab").returncode, 0)  # no host at all

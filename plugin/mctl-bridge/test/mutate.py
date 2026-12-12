@@ -443,6 +443,7 @@ M=[
  ("pty: one numbered option is a permission prompt", PTY, 'if len(opts) >= 2: q = (i, opts)', 'if len(opts) >= 1: q = (i, opts)', 1),
  ("pty: the command is cut at the wrong rule", PTY, 'while j >= 0 and not SOLID.search(lines[j]): j -= 1', 'j = max(i - 1, 0)', 1),
  ("pty: dialogs without options are not pending", PTY, 'FOOTER = re.compile(r"enter to confirm|esc to cancel|press enter to continue", re.IGNORECASE)', 'FOOTER = re.compile(r"NEVERMATCHES")', 1),
+ ("pty: confirm refuses a screen that is still being drawn", PTY, '                    if time.time() - last_out < CONFIRM_QUIET_S:', '                    if False:', 1),
  ("pty: a lower-case dialog footer is still a dialog", PTY, 'FOOTER = re.compile(r"enter to confirm|esc to cancel|press enter to continue", re.IGNORECASE)', 'FOOTER = re.compile(r"Enter to confirm|Esc to cancel|Press Enter to continue")', 1),
  ("pty: idle time is not measured", PTY, '"idle_s": round(time.time() - last_out, 1)', '"idle_s": 0.0', 1),
  ("pty: output does not reset idle time", PTY, 'screen.feed(data); last_out = time.time()', 'screen.feed(data)', 1),

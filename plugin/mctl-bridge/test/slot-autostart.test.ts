@@ -83,6 +83,7 @@ case "$1" in
   confirm)
     [ -e $D/confirm.fail ] && exit 1
     [ -e $D/confirm.changed ] && { echo changed; exit 4; }
+    [ -e $D/confirm.breaks-bridge ] && touch $D/sessions.fail
     echo pressed; touch $D/pressed; exit 0 ;;
   prompt)
     [ -e $D/prompt.makes-hold ] && { mkdir -p $D/H/run; touch $D/H/run/slot-a.hold; }
@@ -435,7 +436,15 @@ describe("autostart", () => {
       const b = box(files(pending(devDetail()), { "confirm.fail": "" }));
       const r = run(AUTOSTART, { ...b.env, ...on });
       expect(r.out).toContain("UNKNOWN slot a: the confirm call gave no clear answer");
+      expect(r.out).toContain("may or may not have been delivered");
       expect(r.out).not.toContain("NEEDS-DIALOG");
+      expect(r.code).toBe(2);
+    });
+
+    test("Enter pressed, then the bridge stops answering: UNKNOWN (exit 2), not 'did not register'", () => {
+      const b = box(files(pending(devDetail()), { "confirm.breaks-bridge": "" }));
+      const r = run(AUTOSTART, { ...b.env, ...on });
+      expect(r.out).toContain("UNKNOWN slot a: Enter was pressed but the registration could not be read");
       expect(r.code).toBe(2);
     });
 
@@ -811,6 +820,31 @@ describe("slot.sh status and start's process check", () => {
         expect(r.stdout).toBe("");
         expect(r.stderr).toContain("UNKNOWN");
       }
+    });
+
+    test("hold writes the file and returns only once no autostart run holds the lock", () => {
+      const { env } = sandbox(3);
+      const run_ = path.join(env.MCTL_BRIDGE_HOME!, "run");
+      fs.mkdirSync(run_, { recursive: true });
+      const lock = path.join(run_, "slot-autostart.lock");
+      // a "run in progress": holds the autostart lock for 2 s
+      const holder = spawn("/usr/bin/python3", ["-I", "-c", "import fcntl,os,sys,time\nfd=os.open(sys.argv[1],os.O_RDWR|os.O_CREAT,0o600); fcntl.flock(fd,fcntl.LOCK_EX); print('locked',flush=True); time.sleep(2)", lock], { stdio: ["ignore", "pipe", "ignore"] });
+      const t0 = Date.now();
+      while (!fs.existsSync(lock)) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50);
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 300);
+      const r = sh(["hold", "a"], env);
+      expect(r.status).toBe(0);
+      expect(Date.now() - t0).toBeGreaterThanOrEqual(1500); // it waited for the run
+      expect(fs.existsSync(path.join(run_, "slot-a.hold"))).toBe(true);
+      holder.kill();
+      // a run that does not finish in time: hold is written, the command fails loudly
+      const stuck = spawn("/usr/bin/python3", ["-I", "-c", "import fcntl,os,sys,time\nfd=os.open(sys.argv[1],os.O_RDWR|os.O_CREAT,0o600); fcntl.flock(fd,fcntl.LOCK_EX); time.sleep(10)", lock], { stdio: "ignore" });
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 500);
+      const r2 = sh(["hold", "b"], { ...env, MCTL_BRIDGE_HOLD_WAIT_S: "1" });
+      stuck.kill();
+      expect(r2.status).toBe(1);
+      expect(r2.stderr).toContain("did not finish in time");
+      expect(fs.existsSync(path.join(run_, "slot-b.hold"))).toBe(true);
     });
 
     test("start refuses when it cannot tell whether the slot runs, and when it runs", () => {

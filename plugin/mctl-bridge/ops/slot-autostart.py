@@ -39,7 +39,8 @@ operator: when the slot has not registered and a dialog is waiting, the status l
 Since 2026-12-12 launchd also runs it every 5 minutes (StartInterval), not only at load: on 11.12 the
 dialog rendered after the one boot run had given up ("shows no dialog"), and both slots sat at it for
 23 hours. A slot the operator stopped on purpose is kept down by a hold file <bridge-dir>/run/slot-<name>.hold
-(any content): such a slot is skipped (exit 1) and nothing is started or pressed; the file is checked on
+(any content; `slot.sh hold <name>` writes it and then waits for a run in progress to finish, so no run
+can still start or press after it returns): such a slot is skipped (exit 1) and nothing is started or pressed; the file is checked on
 entry and again right before a start and before the key. A hold location that cannot be read is UNKNOWN
 (exit 2), never "no hold".
 
@@ -247,14 +248,17 @@ class Run:
         return True
 
     def wait_registered(self):
+        """True registered; False not registered (the last read was clean); None UNKNOWN (the last read failed)."""
+        last_ok = False
         for j in range(self.reg_tries):
             try:
                 if self.sessions([self._slot])[self._slot][0] == "live":
                     return True
+                last_ok = True
             except L.Unknown:
-                pass
+                last_ok = False
             self.pause()
-        return False
+        return False if last_ok else None
 
     def confirm_dialog(self, slot, d):
         """Enter on the development-channel warning. The check and the key are ONE call on the pty host
@@ -278,7 +282,7 @@ class Run:
         if rc == 4 and out.strip() == "changed":
             self.say("slot %s: the screen changed before the key; nothing was pressed" % slot)
             return "skip"
-        self.say("UNKNOWN slot %s: the confirm call gave no clear answer (exit %s); nothing was pressed" % (slot, rc))
+        self.say("UNKNOWN slot %s: the confirm call gave no clear answer (exit %s); Enter may or may not have been delivered" % (slot, rc))
         self.note(2)
         return "unknown"
 
@@ -318,15 +322,23 @@ class Run:
             if rc != 0:
                 self.say("slot %s start FAILED (slot.sh start exited %s)" % (slot, rc))
                 return self.note(1)
-        if self.wait_registered():
+        w = self.wait_registered()
+        if w:
             return self.say("slot %s started and registered" % slot)
+        if w is None:
+            self.say("UNKNOWN slot %s: the registration could not be read (sessions failed)" % slot)
+            return self.note(2)
         d = self.dialog(slot)
         c = self.confirm_dialog(slot, d)
         if c in ("unknown", "held"):
             return
         if c == "pressed":
-            if self.wait_registered():
+            w = self.wait_registered()
+            if w:
                 return self.say("slot %s registered after the start dialog was confirmed" % slot)
+            if w is None:
+                self.say("UNKNOWN slot %s: Enter was pressed but the registration could not be read (sessions failed)" % slot)
+                return self.note(2)
             d = self.dialog(slot)
         elif d[0] == "pending" and c == "skip":
             d = self.dialog(slot)  # report what the screen shows now, not the first snapshot

@@ -174,6 +174,7 @@ DASHED = re.compile(r"^[\s╌┄┈─━│]*$")
 QUESTION = re.compile(r"^\s*(?:Do you want to|Would you like to|Allow)\b.*\?\s*$")
 OPTION = re.compile(r"^\s*[❯>]?\s*(\d+)\.\s+(\S.*?)\s*$")
 BACK_LIMIT = 400  # scrollback lines a prompt box may extend above the screen
+CONFIRM_QUIET_S = 1.0  # `confirm` presses only on a screen with no output for this long
 # Case-insensitive: Claude Code 2.1.3xx writes "enter to confirm · esc to cancel" in lower case. With the
 # old case-sensitive match the development-channel dialog went unseen on 2026-12-11 and two slots sat at
 # it for 23 hours while every reader reported "no dialog".
@@ -310,6 +311,17 @@ def serve(d, argv):
                 # (or slip a key in) between this check and the write.
                 if not alive: c.sendall(b"dead")
                 else:
+                    # First take in whatever the child already wrote (an operator key handled earlier may
+                    # have changed the screen without the host having read it yet), then require a quiet
+                    # screen: output in the last CONFIRM_QUIET_S means the TUI is still moving: no key.
+                    for _ in range(64):
+                        if not select.select([fd], [], [], 0)[0]: break
+                        try: data = os.read(fd, 65536)
+                        except OSError: break
+                        if not data: break
+                        absorb(data)
+                    if time.time() - last_out < CONFIRM_QUIET_S:
+                        c.sendall(b"changed"); continue
                     vis = screen.visible(); full = screen.lines()
                     back = full[:-len(vis)] if len(full) > len(vis) and full[-len(vis):] == vis else []
                     now = prompt_hash(find_prompt(vis, back))

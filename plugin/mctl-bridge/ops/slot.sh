@@ -14,6 +14,7 @@
 #   slot.sh prompt <slot>             JSON: is a permission prompt waiting, whole command included
 #   slot.sh state <slot>              JSON: alive, seconds since last output, prompt (not heartbeat)
 #   slot.sh keys <slot> <string>      type into the slot (printf escapes: \r = Enter)
+#   slot.sh hold <slot>               keep the slot down: autostart skips it (rm run/slot-<slot>.hold to release)
 #   slot.sh confirm <slot> <hash>     Enter, only if the prompt on screen still has this hash (atomic on the host)
 #   slot.sh list                      running slots
 #   slot.sh status <slot>             prints running (exit 0) or absent (exit 3); any other exit is
@@ -315,6 +316,17 @@ RUN
     ;;
   keys)
     s=${1:?slot}; slotctx $s; as_ $PY -I $PTY keys $D "${2:?string}"
+    ;;
+  hold)  # keep a slot down: write run/slot-<s>.hold, then wait until no autostart run is in progress
+    s=${1:?slot}
+    [[ $s =~ ^[a-z0-9][a-z0-9-]{0,30}$ ]] || { echo "bad slot name" >&2; exit 2; }
+    mkdir -p "$H/run" && print -r -- "held $(date -u +%FT%TZ)" > "$H/run/slot-$s.hold" || exit 1
+    # A run that checked the hold before it existed may still start or press: take its lock once.
+    /usr/bin/python3 -I -c 'import fcntl,os,sys,signal
+signal.alarm(int(sys.argv[2]))
+fd=os.open(sys.argv[1],os.O_RDWR|os.O_CREAT,0o600); fcntl.flock(fd,fcntl.LOCK_EX)' "$H/run/slot-autostart.lock" "${MCTL_BRIDGE_HOLD_WAIT_S:-900}" \
+      || { echo "slot $s: hold written, but a running autostart did not finish in time; check its log before stopping" >&2; exit 1; }
+    echo "slot $s held: autostart will not start or press it; remove $H/run/slot-$s.hold to release"
     ;;
   confirm)  # Enter only if the slot still shows the prompt with this hash (checked atomically on the host): 0 pressed, 4 changed, else UNKNOWN
     s=${1:?slot}; slotctx $s; as_ $PY -I $PTY confirm $D "${2:?hash}"
