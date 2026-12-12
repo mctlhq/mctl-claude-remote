@@ -348,7 +348,8 @@ class Run:
         elif d[0] == "pending" and c == "skip":
             d = self.dialog(slot)  # report what the screen shows now, not the first snapshot
         if d[0] == "pending":
-            self.say("slot %s NEEDS-DIALOG kind=%s hash=%s: waiting for the orchestrator or the operator, nothing was pressed" % (slot, d[1], d[2]))
+            self.say("slot %s NEEDS-DIALOG kind=%s hash=%s: waiting for the orchestrator or the operator, %s" % (
+                slot, d[1], d[2], "Enter was pressed once on the start dialog, nothing more" if c == "pressed" else "nothing was pressed"))
             self.note(3)
         elif d[0] == "none":
             self.say("slot %s did not register within %d tries and shows no dialog; left as it is" % (slot, self.reg_tries))

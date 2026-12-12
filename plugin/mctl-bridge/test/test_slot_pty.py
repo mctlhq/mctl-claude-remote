@@ -372,6 +372,8 @@ class RenderedScreen(unittest.TestCase):
         self.assertNotIn("GOT-KEYS", run("show", self.d, "50").stdout, "a mismatched hash sent a key")
         r = run("confirm", self.d, h)
         self.assertEqual((r.returncode, r.stdout.strip()), (0, "pressed"))
+        r = run("confirm", self.d, h)  # one Enter per host, however slowly the child takes the first
+        self.assertEqual((r.returncode, r.stdout.strip()), (4, "touched"))
         self.assertTrue(wait_for(lambda: "GOT-KEYS" in run("show", self.d, "50").stdout), "Enter never reached the slot")
 
     def test_confirm_refuses_a_screen_that_is_still_being_drawn(self):

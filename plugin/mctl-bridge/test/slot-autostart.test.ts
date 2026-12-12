@@ -839,7 +839,8 @@ describe("slot.sh status and start's process check", () => {
       // a "run in progress": holds the autostart lock for 2 s
       const holder = spawn("/usr/bin/python3", ["-I", "-c", "import fcntl,os,sys,time\nfd=os.open(sys.argv[1],os.O_RDWR|os.O_CREAT,0o600); fcntl.flock(fd,fcntl.LOCK_EX); print('locked',flush=True); time.sleep(2)", lock], { stdio: ["ignore", "pipe", "ignore"] });
       const t0 = Date.now();
-      while (!fs.existsSync(lock)) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50);
+      for (let i = 0; i < 100 && !fs.existsSync(lock); i++) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50);
+      expect(fs.existsSync(lock)).toBe(true); // bounded: a helper that died early fails the test, it does not hang it
       Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 300);
       const r = sh(["hold", "a"], env);
       expect(r.status).toBe(0);

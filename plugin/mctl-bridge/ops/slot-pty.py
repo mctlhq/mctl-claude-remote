@@ -323,9 +323,9 @@ def serve(d, argv):
                     # First take in whatever the child already wrote (an operator key handled earlier may
                     # have changed the screen without the host having read it yet), then require a quiet
                     # screen: output in the last CONFIRM_QUIET_S means the TUI is still moving: no key.
-                    gone = False
+                    gone = False; drained = False
                     for _ in range(64):
-                        if not select.select([fd], [], [], 0)[0]: break
+                        if not select.select([fd], [], [], 0)[0]: drained = True; break
                         try: data = os.read(fd, 65536)
                         except OSError: data = b""
                         if not data: gone = True; break
@@ -337,12 +337,13 @@ def serve(d, argv):
                     # on this host: the person who typed owns the slot.
                     if keyed:
                         c.sendall(b"touched"); continue
-                    if time.time() - last_out < CONFIRM_QUIET_S:  # the screen is still being drawn
+                    if not drained or time.time() - last_out < CONFIRM_QUIET_S:  # still being drawn
                         c.sendall(b"changed"); continue
                     vis = screen.visible(); full = screen.lines()
                     back = full[:-len(vis)] if len(full) > len(vis) and full[-len(vis):] == vis else []
                     now = prompt_hash(find_prompt(vis, back))
                     if now is not None and now == h and time.time() <= exp:  # expiry again, right at the key
+                        keyed = True  # one Enter per host: a child slow to take it must not get a second one
                         os.write(fd, b"\r"); c.sendall(b"pressed")
                     else: c.sendall(b"changed")
             elif cmd == b"K" and alive: os.write(fd, arg); keyed = True; c.sendall(b"ok")
