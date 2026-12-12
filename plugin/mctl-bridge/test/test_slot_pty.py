@@ -427,7 +427,7 @@ class RenderedScreen(unittest.TestCase):
         h = self.prompt()["hash"]
         time.sleep(1.3)
         s_ = socket.socket(socket.AF_UNIX); s_.connect(os.path.join(self.d, "ctl.sock"))
-        s_.sendall(("C%s %.3f" % (h, time.time() + 30)).encode())  # never closes its write side
+        s_.sendall(("C%s %.3f" % (h, time.time() + 4.5)).encode())  # valid expiry; never closes its write side
         s_.settimeout(6)
         self.assertEqual(s_.recv(16), b"bad"); s_.close()
         time.sleep(0.5)

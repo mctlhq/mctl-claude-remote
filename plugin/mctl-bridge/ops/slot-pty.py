@@ -299,9 +299,10 @@ def serve(d, argv):
         if srv not in r: continue
         c, _ = srv.accept()
         try:
-            req = b""; c.settimeout(2); complete = False
+            req = b""; c.settimeout(2); complete = False; read_end = time.time() + 2
             try:
                 while True:
+                    c.settimeout(max(0.01, read_end - time.time()))  # 2 s for the whole request, not per byte
                     x = c.recv(65536)
                     if not x: complete = True; break
                     req += x

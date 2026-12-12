@@ -228,7 +228,7 @@ class Run:
     def held(self, slot):
         """True / False / None (UNKNOWN): an unreadable hold file location is not "no hold"."""
         try:
-            os.stat(os.path.join(self.home, "run", "slot-%s.hold" % slot))
+            os.lstat(os.path.join(self.home, "run", "slot-%s.hold" % slot))  # any entry holds, a dangling link too
             return True
         except FileNotFoundError:
             return False

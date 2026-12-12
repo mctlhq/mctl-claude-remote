@@ -484,6 +484,17 @@ describe("autostart", () => {
       expect(r.code).toBe(1); // a hold is exit 1, even with the other slot healthy
     });
 
+    test("a dangling symlink as the hold file still holds", () => {
+      const b = box({ "sessions.json": sessions([dead("a"), slot("b")]) });
+      const run_ = path.join(b.dir, "H", "run");
+      fs.mkdirSync(run_, { recursive: true });
+      fs.symlinkSync(path.join(b.dir, "gone"), path.join(run_, "slot-a.hold"));
+      const r = run(AUTOSTART, b.env);
+      expect(starts(b)).toEqual([]);
+      expect(r.out).toContain("slot a held by run/slot-a.hold");
+      expect(r.code).toBe(1);
+    });
+
     test("a hold location that cannot be read is UNKNOWN (exit 2), never 'no hold'", () => {
       const b = box({ "sessions.json": sessions([dead("a"), slot("b")]) });
       const run_ = path.join(b.dir, "H", "run");
