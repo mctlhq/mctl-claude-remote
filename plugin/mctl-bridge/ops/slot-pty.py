@@ -304,7 +304,19 @@ def serve(d, argv):
                     req += x
             except socket.timeout: pass
             cmd, arg = req[:1], req[1:]
-            if cmd == b"K" and alive: os.write(fd, arg); c.sendall(b"ok")
+            if cmd == b"C":
+                # Enter only if the screen still shows the prompt with this hash. The host serves one
+                # request at a time and reads no pty output meanwhile, so nothing can change the screen
+                # (or slip a key in) between this check and the write.
+                if not alive: c.sendall(b"dead")
+                else:
+                    vis = screen.visible(); full = screen.lines()
+                    back = full[:-len(vis)] if len(full) > len(vis) and full[-len(vis):] == vis else []
+                    now = prompt_hash(find_prompt(vis, back))
+                    if now is not None and now.encode() == arg.strip():
+                        os.write(fd, b"\r"); c.sendall(b"pressed")
+                    else: c.sendall(b"changed")
+            elif cmd == b"K" and alive: os.write(fd, arg); c.sendall(b"ok")
             elif cmd == b"K": c.sendall(b"dead")
             elif cmd == b"P": c.sendall(b"alive" if alive else b"dead")
             elif cmd == b"S": c.sendall(buf)
@@ -371,6 +383,16 @@ def main():
     elif cmd == "keys":
         text = sys.argv[3].encode().decode("unicode_escape").encode("latin-1")
         sys.stdout.write(call(sys.argv[2], b"K" + text).decode() + "\n")
+    elif cmd == "confirm":
+        # Enter on the prompt whose hash is argv[3], atomically on the host. Exit 0 pressed, 4 the screen
+        # shows something else (nothing pressed), 1 anything else (dead, an old host, no answer): UNKNOWN.
+        h = sys.argv[3]
+        if not re.fullmatch(r"[0-9a-f]{12}", h): sys.exit("bad hash")
+        try: reply = call(sys.argv[2], b"C" + h.encode())
+        except OSError as e: sys.exit(f"confirm UNKNOWN ({e.__class__.__name__})")
+        if reply == b"pressed": print("pressed"); sys.exit(0)
+        if reply == b"changed": print("changed"); sys.exit(4)
+        sys.exit("confirm UNKNOWN (unexpected answer)")
     elif cmd == "show":
         lines = [l for l in query(sys.argv[2], b"R").decode("utf-8", "replace").split("\n") if l.strip()]
         n = int(sys.argv[3]) if len(sys.argv) > 3 else 20

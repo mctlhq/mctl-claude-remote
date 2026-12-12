@@ -30,14 +30,18 @@ always ends at, when MCTL_BRIDGE_AUTOSTART_CONFIRM_DEV_CHANNELS=1. That dialog i
 content, not by a hash (the hash covers the whole screen and changes with every Claude Code wording or
 banner): kind "dialog", a line "Loading development channels", the channel line naming exactly
 "server:mctl-bridge", and the cursor on option 1 "I am using this for local development". A permission
-prompt (kind "permission") or any other dialog is never answered. The screen is read again right before
-the key; a changed or unreadable screen means no key. Anything else stays with the orchestrator or the
+prompt (kind "permission") or any other dialog is never answered. The key is sent by `slot.sh confirm`,
+which checks on the pty host, in the same request, that the screen still shows the validated prompt
+(same hash): a changed screen means no key; an unclear answer (an old host without the command
+included) is UNKNOWN, exit 2, no key. Anything else stays with the orchestrator or the
 operator: when the slot has not registered and a dialog is waiting, the status line says NEEDS-DIALOG (kind and hash only) and the exit is 3.
 
 Since 2026-12-12 launchd also runs it every 5 minutes (StartInterval), not only at load: on 11.12 the
 dialog rendered after the one boot run had given up ("shows no dialog"), and both slots sat at it for
 23 hours. A slot the operator stopped on purpose is kept down by a hold file <bridge-dir>/run/slot-<name>.hold
-(any content): such a slot is skipped and nothing is started or pressed.
+(any content): such a slot is skipped (exit 1) and nothing is started or pressed; the file is checked on
+entry and again right before a start and before the key. A hold location that cannot be read is UNKNOWN
+(exit 2), never "no hold".
 
 One run at a time: an exclusive lock on <bridge-dir>/run/slot-autostart.lock that the kernel drops when
 the process dies; a run that cannot take it touches no log file. ONE deadline (MCTL_BRIDGE_AUTOSTART_DEADLINE_S;
@@ -220,7 +224,27 @@ class Run:
         return 0
 
     def held(self, slot):
-        return os.path.exists(os.path.join(self.home, "run", "slot-%s.hold" % slot))
+        """True / False / None (UNKNOWN): an unreadable hold file location is not "no hold"."""
+        try:
+            os.stat(os.path.join(self.home, "run", "slot-%s.hold" % slot))
+            return True
+        except FileNotFoundError:
+            return False
+        except OSError:
+            return None
+
+    def hold_stop(self, slot):
+        """Checked on entry and again right before every start or key. True = stop here (logged, noted)."""
+        h = self.held(slot)
+        if h is False:
+            return False
+        if h is None:
+            self.say("UNKNOWN slot %s: cannot tell whether run/slot-%s.hold exists; nothing started or pressed" % (slot, slot))
+            self.note(2)
+        else:
+            self.say("slot %s held by run/slot-%s.hold: skipped, nothing started or pressed" % (slot, slot))
+            self.note(1)
+        return True
 
     def wait_registered(self):
         for j in range(self.reg_tries):
@@ -233,29 +257,35 @@ class Run:
         return False
 
     def confirm_dialog(self, slot, d):
-        """Enter on the development-channel warning, after a second read shows the same screen. True = pressed."""
+        """Enter on the development-channel warning. The check and the key are ONE call on the pty host
+        (`slot.sh confirm <slot> <hash>`): the host presses only if the prompt on screen still has the
+        hash of the screen validated here, so nothing (an operator's key, a permission prompt) can come
+        in between. Returns "pressed", "skip" (not this dialog, or the screen changed: nothing pressed)
+        or "unknown" (the host's answer could not be read: nothing pressed, exit 2)."""
         if not self.confirm or d[0] != "pending" or d[1] != "dialog" or not is_dev_channel_dialog(d[3]):
-            return False
-        again = self.dialog(slot)
-        if again != d:
-            self.say("slot %s: the dialog changed or could not be read again; nothing was pressed" % slot)
-            return False
+            return "skip"
+        if self.hold_stop(slot):
+            return "held"
         try:
-            rc, _ = L.run_cmd([self.slot_sh, "keys", slot, "\\r"], self.budget(20))
+            rc, out = L.run_cmd([self.slot_sh, "confirm", slot, d[2]], self.budget(20))
         except L.Unknown:
             if self.remaining() <= 0:
                 raise Deadline()
-            rc = 1
-        if rc != 0:
-            self.say("slot %s: pressing Enter on the development-channel dialog failed (slot.sh keys exited %s)" % (slot, rc))
-            return False
-        self.say("slot %s: confirmed the development-channel dialog hash=%s (Enter on option 1)" % (slot, d[2]))
-        return True
+            rc, out = 1, ""
+        if rc == 0 and out.strip() == "pressed":
+            self.say("slot %s: confirmed the development-channel dialog hash=%s (Enter on option 1)" % (slot, d[2]))
+            return "pressed"
+        if rc == 4 and out.strip() == "changed":
+            self.say("slot %s: the screen changed before the key; nothing was pressed" % slot)
+            return "skip"
+        self.say("UNKNOWN slot %s: the confirm call gave no clear answer (exit %s); nothing was pressed" % (slot, rc))
+        self.note(2)
+        return "unknown"
 
     def one(self, slot, repo):
         self._slot = slot
-        if self.held(slot):
-            return self.say("slot %s held by run/slot-%s.hold: skipped, nothing started or pressed" % (slot, slot))
+        if self.hold_stop(slot):
+            return
         try:
             states = self.sessions([slot])
         except L.Unknown as e:
@@ -277,6 +307,8 @@ class Run:
         else:
             if self.start_gate(slot, det) is not True:
                 return
+            if self.hold_stop(slot):  # the operator may have stopped it during the checks above
+                return
             try:
                 rc, _ = L.run_cmd([self.slot_sh, "start", slot, repo], self.budget(self.start_cap))
             except L.Unknown:
@@ -289,10 +321,15 @@ class Run:
         if self.wait_registered():
             return self.say("slot %s started and registered" % slot)
         d = self.dialog(slot)
-        if self.confirm_dialog(slot, d):
+        c = self.confirm_dialog(slot, d)
+        if c in ("unknown", "held"):
+            return
+        if c == "pressed":
             if self.wait_registered():
                 return self.say("slot %s registered after the start dialog was confirmed" % slot)
             d = self.dialog(slot)
+        elif d[0] == "pending" and c == "skip":
+            d = self.dialog(slot)  # report what the screen shows now, not the first snapshot
         if d[0] == "pending":
             self.say("slot %s NEEDS-DIALOG kind=%s hash=%s: waiting for the orchestrator or the operator, nothing was pressed" % (slot, d[1], d[2]))
             self.note(3)

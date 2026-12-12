@@ -304,7 +304,9 @@ runs it at load (`RunAtLoad`) and **every 5 minutes** (`StartInterval` 300), nev
 2026-12-12 it was boot-only; on 2026-12-11 the one boot run gave up before the start dialog rendered, and
 both slots sat at that dialog for 23 hours. A run is idempotent and takes a lock, so a live slot costs one
 `sessions` read. A slot stopped on purpose is kept down by a hold file `<bridge-dir>/run/slot-<name>.hold`
-(any content; delete it to let the slot come back), or by leaving it out of `MCTL_BRIDGE_AUTOSTART_SLOTS` (`a=<repo dir> b=<repo dir>`, shell-style words, quote a dir that
+(any content; delete it to let the slot come back). A held slot is exit 1; the file is checked on entry
+and again right before a start and before the key, and a hold location that cannot be read is UNKNOWN
+(exit 2), or by leaving it out of `MCTL_BRIDGE_AUTOSTART_SLOTS` (`a=<repo dir> b=<repo dir>`, shell-style words, quote a dir that
 has a space, nothing is globbed). Detecting a slot that dies later is the heartbeat check's job.
 
 Per slot, in order:
@@ -340,8 +342,13 @@ It presses at most one key, Enter, and only on the development-channel warning t
 ends at, when `MCTL_BRIDGE_AUTOSTART_CONFIRM_DEV_CHANNELS=1` (the template sets it). The dialog is
 recognised by content, not by hash (the hash covers the whole screen and changes with every Claude Code
 wording or banner): kind `dialog`, a "Loading development channels" line, the channel line naming exactly
-`server:mctl-bridge`, and the cursor on option 1 "I am using this for local development". The screen is
-read again right before the key; a changed or unreadable screen means no key. A permission prompt and any
+`server:mctl-bridge`, and the cursor on option 1 "I am using this for local development". The key goes
+through `slot.sh confirm <slot> <hash>`: the pty host checks, within the same request, that the prompt on
+screen still has the hash autostart validated, and only then writes Enter. The host serves one request at a
+time and reads no output meanwhile, so neither an operator's key nor a new permission prompt can come in
+between. A changed screen means no key; an unclear answer (an old host without `confirm` included) is
+UNKNOWN, exit 2, no key. Slot hosts started before this change answer `confirm` with nothing, so they are
+never pressed until restarted. A permission prompt and any
 other dialog are never answered: the line says `NEEDS-DIALOG kind=... hash=...` (kind and hash, never the
 text) and the exit is 3, as before.
 

@@ -48,7 +48,9 @@ interface Box {
 //   tasks.json         what `tasks` prints (default: nothing open); tasks.fail makes it exit 1
 //   running            slots `slot.sh status` reports as running (others: absent, exit 3); status.fail: exit 1
 //   prompt.json        what `slot.sh prompt` prints; prompt2.json from the second read on
-//   afterkeys.json     what `sessions` prints once `slot.sh keys` has run
+//   afterkeys.json     what `sessions` prints once `slot.sh confirm` has pressed
+//   confirm.fail / confirm.changed   `slot.sh confirm` exits 1 / answers "changed" (exit 4)
+//   prompt.makes-hold  `slot.sh prompt` creates run/slot-a.hold (the operator stops the slot meanwhile)
 function box(files: Record<string, string>, startRc = 0): Box {
   const dir = fs.mkdtempSync(path.join(tmp, "b-"));
   for (const [f, body] of Object.entries(files)) fs.writeFileSync(path.join(dir, f), body);
@@ -67,7 +69,7 @@ fi
 [ -e $D/sessions.hang ] && sleep 60
 [ -e $D/sessions.fail ] && exit 1
 n=$(grep -c '^slot.sh start' $D/calls)
-if grep -q '^slot.sh keys' $D/calls 2>/dev/null && [ -e $D/afterkeys.json ]; then cat $D/afterkeys.json
+if [ -e $D/pressed ] && [ -e $D/afterkeys.json ]; then cat $D/afterkeys.json
 elif [ "$n" -ge 2 ] && [ -e $D/after2.json ]; then cat $D/after2.json
 elif [ "$n" -ge 1 ] && [ -e $D/after.json ]; then cat $D/after.json
 else cat $D/sessions.json; fi`);
@@ -78,7 +80,12 @@ case "$1" in
     if grep -qx "$2" $D/running 2>/dev/null; then echo running; exit 0; fi
     echo absent; exit 3 ;;
   start) [ -e $D/start.sleep ] && sleep $(cat $D/start.sleep); [ ${startRc} -eq 0 ] && touch $D/started; exit ${startRc} ;;
+  confirm)
+    [ -e $D/confirm.fail ] && exit 1
+    [ -e $D/confirm.changed ] && { echo changed; exit 4; }
+    echo pressed; touch $D/pressed; exit 0 ;;
   prompt)
+    [ -e $D/prompt.makes-hold ] && { mkdir -p $D/H/run; touch $D/H/run/slot-a.hold; }
     if [ -e $D/prompt2.json ] && [ "$(grep -c '^slot.sh prompt' $D/calls)" -ge 2 ]; then cat $D/prompt2.json; exit 0; fi
     cat $D/prompt.json 2>/dev/null || exit 1 ;;
   *) exit 0 ;;
@@ -374,14 +381,13 @@ describe("autostart", () => {
     ];
     const pending = (detail: string[], kind = "dialog") => JSON.stringify({ pending: true, prompt: { kind, question: null, options: [], detail }, hash: "34c6040abf19" });
     const files = (prompt: string, extra: Record<string, string> = {}) => ({ "sessions.json": sessions([dead("a"), slot("b")]), running: "a\n", "prompt.json": prompt, "afterkeys.json": sessions([slot("a"), slot("b")]), ...extra });
-    const keys = (b: Box) => b.calls().filter((c) => c.startsWith("slot.sh keys"));
+    const keys = (b: Box) => b.calls().filter((c) => c.startsWith("slot.sh keys") || c.startsWith("slot.sh confirm"));
     const on = { MCTL_BRIDGE_AUTOSTART_CONFIRM_DEV_CHANNELS: "1" };
 
     test("enabled: Enter once on the dev-channel dialog of a running, unregistered slot; it registers, exit 0", () => {
       const b = box(files(pending(devDetail())));
       const r = run(AUTOSTART, { ...b.env, ...on });
-      // the fake logs with sh's echo, which turns the literal \\r argument into a carriage return
-      expect(keys(b).map((c) => c.trim())).toEqual(["slot.sh keys a"]);
+      expect(keys(b)).toEqual(["slot.sh confirm a 34c6040abf19"]);
       expect(r.out).toContain("slot a: confirmed the development-channel dialog");
       expect(r.out).toContain("slot a registered after the start dialog was confirmed");
       expect(r.code).toBe(0);
@@ -417,11 +423,28 @@ describe("autostart", () => {
       expect(r.code).toBe(3);
     });
 
-    test("the screen changed between the two reads: nothing pressed", () => {
-      const b = box(files(pending(devDetail()), { "prompt2.json": pending(devDetail({ cursor: 2 })) }));
+    test("the host finds a different screen at the key: nothing pressed, the current dialog is reported", () => {
+      const b = box(files(pending(devDetail()), { "confirm.changed": "" }));
+      const r = run(AUTOSTART, { ...b.env, ...on });
+      expect(fs.existsSync(path.join(b.dir, "pressed"))).toBe(false);
+      expect(r.out).toContain("the screen changed before the key; nothing was pressed");
+      expect(r.code).toBe(3);
+    });
+
+    test("an unclear answer from the confirm call is UNKNOWN: exit 2, not NEEDS-DIALOG", () => {
+      const b = box(files(pending(devDetail()), { "confirm.fail": "" }));
+      const r = run(AUTOSTART, { ...b.env, ...on });
+      expect(r.out).toContain("UNKNOWN slot a: the confirm call gave no clear answer");
+      expect(r.out).not.toContain("NEEDS-DIALOG");
+      expect(r.code).toBe(2);
+    });
+
+    test("a hold file created while the run waits stops the key", () => {
+      const b = box(files(pending(devDetail()), { "prompt.makes-hold": "" }));
       const r = run(AUTOSTART, { ...b.env, ...on });
       expect(keys(b)).toEqual([]);
-      expect(r.out).toContain("the dialog changed or could not be read again");
+      expect(r.out).toContain("slot a held by run/slot-a.hold");
+      expect(r.code).toBe(1);
     });
 
     test("a bad flag value is a configuration error (exit 2), nothing touched", () => {
@@ -440,7 +463,23 @@ describe("autostart", () => {
       const r = run(AUTOSTART, b.env);
       expect(r.out).toContain("slot a held by run/slot-a.hold");
       expect(b.calls().filter((c) => c.startsWith("slot.sh start"))).toEqual(["slot.sh start b /work/b"]);
-      expect(r.code).toBe(0);
+      expect(r.code).toBe(1); // a hold is exit 1, even with the other slot healthy
+    });
+
+    test("a hold location that cannot be read is UNKNOWN (exit 2), never 'no hold'", () => {
+      const b = box({ "sessions.json": sessions([dead("a"), slot("b")]) });
+      const run_ = path.join(b.dir, "H", "run");
+      fs.mkdirSync(run_, { recursive: true });
+      // the fake CLI takes search permission away from run/ once the bridge is up (the lock is already held)
+      fs.writeFileSync(path.join(b.dir, "cli"), fs.readFileSync(path.join(b.dir, "cli"), "utf8").replace('[ "$1" = sessions ] || exit 9', `[ "$1" = sessions ] || exit 9\nchmod 000 ${JSON.stringify(run_)}`));
+      try {
+        const r = run(AUTOSTART, b.env);
+        expect(r.out).toContain("UNKNOWN slot a: cannot tell whether run/slot-a.hold exists");
+        expect(starts(b)).toEqual([]);
+        expect(r.code).toBe(2);
+      } finally {
+        fs.chmodSync(run_, 0o700);
+      }
     });
   });
 
@@ -481,8 +520,10 @@ describe("autostart", () => {
     expect(r.out).toContain("slot a NEEDS-DIALOG kind=dialog hash=0123456789ab");
     expect(r.out).not.toContain("secret-looking");
     expect(b.calls().some((c) => c.startsWith("slot.sh keys"))).toBe(false);
-    // the only key the script can send is Enter, from one place
-    expect(fs.readFileSync(path.join(OPS, "slot-autostart.py"), "utf8").match(/"keys"/g)).toHaveLength(1);
+    // the script never types: its only key is Enter through the host-checked `confirm`, from one place
+    const src = fs.readFileSync(path.join(OPS, "slot-autostart.py"), "utf8");
+    expect(src).not.toMatch(/"keys"/);
+    expect(src.match(/"confirm"/g)).toHaveLength(1);
   });
 
   test("the launchd template: at load and every 5 minutes, never KeepAlive; dev-channel confirming on", () => {

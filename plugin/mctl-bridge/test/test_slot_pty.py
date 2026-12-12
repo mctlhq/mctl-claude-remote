@@ -344,6 +344,27 @@ class RenderedScreen(unittest.TestCase):
         self.assertEqual(p["kind"], "dialog")
         self.assertIn("Loading development channels", "\n".join(p["detail"]))
 
+    def test_confirm_presses_enter_only_on_the_same_prompt(self):
+        self.start("devchannels")
+        self.assertTrue(wait_for(lambda: self.prompt()["pending"]))
+        h = self.prompt()["hash"]
+        wrong = "0" * 12 if h != "0" * 12 else "1" * 12
+        r = run("confirm", self.d, wrong)
+        self.assertEqual((r.returncode, r.stdout.strip()), (4, "changed"))
+        time.sleep(0.5)
+        self.assertNotIn("GOT-KEYS", run("show", self.d, "50").stdout, "a mismatched hash sent a key")
+        r = run("confirm", self.d, h)
+        self.assertEqual((r.returncode, r.stdout.strip()), (0, "pressed"))
+        self.assertTrue(wait_for(lambda: "GOT-KEYS" in run("show", self.d, "50").stdout), "Enter never reached the slot")
+
+    def test_confirm_on_a_dead_host_or_a_bad_hash_is_not_pressed(self):
+        self.assertNotEqual(run("confirm", self.d, "0123456789ab").returncode, 0)  # no host at all
+        self.start("devchannels")
+        self.assertTrue(wait_for(lambda: self.prompt()["pending"]))
+        self.assertNotEqual(run("confirm", self.d, "not-a-hash").returncode, 0)
+        time.sleep(0.5)
+        self.assertNotIn("GOT-KEYS", run("show", self.d, "50").stdout)
+
     def test_a_question_with_a_single_numbered_line_is_not_a_permission_prompt(self):
         self.start("single")
         self.assertTrue(wait_for(lambda: "1. Yes" in run("show", self.d).stdout))

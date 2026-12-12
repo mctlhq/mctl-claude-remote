@@ -14,6 +14,7 @@
 #   slot.sh prompt <slot>             JSON: is a permission prompt waiting, whole command included
 #   slot.sh state <slot>              JSON: alive, seconds since last output, prompt (not heartbeat)
 #   slot.sh keys <slot> <string>      type into the slot (printf escapes: \r = Enter)
+#   slot.sh confirm <slot> <hash>     Enter, only if the prompt on screen still has this hash (atomic on the host)
 #   slot.sh list                      running slots
 #   slot.sh status <slot>             prints running (exit 0) or absent (exit 3); any other exit is
 #                                     UNKNOWN (cannot tell): never read that as "absent"
@@ -314,6 +315,9 @@ RUN
     ;;
   keys)
     s=${1:?slot}; slotctx $s; as_ $PY -I $PTY keys $D "${2:?string}"
+    ;;
+  confirm)  # Enter only if the slot still shows the prompt with this hash (checked atomically on the host): 0 pressed, 4 changed, else UNKNOWN
+    s=${1:?slot}; slotctx $s; as_ $PY -I $PTY confirm $D "${2:?hash}"
     ;;
   list) running ;;
   status)  # running (0) | absent (3) | UNKNOWN (anything else)
