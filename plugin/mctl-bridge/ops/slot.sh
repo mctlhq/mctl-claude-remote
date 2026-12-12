@@ -320,7 +320,9 @@ RUN
   hold)  # keep a slot down: write run/slot-<s>.hold, then wait until no autostart run is in progress
     s=${1:?slot}
     [[ $s =~ ^[a-z0-9][a-z0-9-]{0,30}$ ]] || { echo "bad slot name" >&2; exit 2; }
-    mkdir -p "$H/run" && print -r -- "held $(date -u +%FT%TZ)" > "$H/run/slot-$s.hold" || exit 1
+    mkdir -p "$H/run" || exit 1
+    # an existing entry (file, link, anything) already holds: never write through it
+    [[ -e "$H/run/slot-$s.hold" || -L "$H/run/slot-$s.hold" ]] || { set -o noclobber; print -r -- "held $(date -u +%FT%TZ)" > "$H/run/slot-$s.hold"; } || exit 1
     # A run that checked the hold before it existed may still start or press: take its lock once.
     /usr/bin/python3 -I -c 'import fcntl,os,sys,signal
 signal.alarm(int(sys.argv[2]))

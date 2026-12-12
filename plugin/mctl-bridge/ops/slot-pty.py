@@ -302,14 +302,16 @@ def serve(d, argv):
             req = b""; c.settimeout(2); complete = False; read_end = time.time() + 2
             try:
                 while True:
-                    c.settimeout(max(0.01, read_end - time.time()))  # 2 s for the whole request, not per byte
+                    left = read_end - time.time()
+                    if left <= 0: break  # 2 s for the whole request, not per byte: then it is cut off
+                    c.settimeout(left)
                     x = c.recv(65536)
                     if not x: complete = True; break
                     req += x
             except socket.timeout: pass
             cmd, arg = req[:1], req[1:]
-            if cmd == b"C" and not complete:
-                c.sendall(b"bad")  # a request cut off by the read timeout is never acted on
+            if cmd in (b"C", b"K") and not complete:
+                c.sendall(b"bad")  # a request cut off by the read deadline is never acted on (no half key sequence)
             elif cmd == b"C":
                 # Enter only if the screen still shows the prompt with this hash. The host serves one
                 # request at a time and reads no pty output meanwhile, so nothing can change the screen

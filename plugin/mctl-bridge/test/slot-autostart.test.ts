@@ -842,6 +842,18 @@ describe("slot.sh status and start's process check", () => {
       }
     });
 
+    test("hold never writes through an existing hold entry (a link to another file)", () => {
+      const { env, dir } = sandbox(3);
+      const run_ = path.join(env.MCTL_BRIDGE_HOME!, "run");
+      fs.mkdirSync(run_, { recursive: true });
+      const victim = path.join(dir, "victim");
+      fs.writeFileSync(victim, "keep me");
+      fs.symlinkSync(victim, path.join(run_, "slot-a.hold"));
+      const r = sh(["hold", "a"], env);
+      expect(r.status).toBe(0);
+      expect(fs.readFileSync(victim, "utf8")).toBe("keep me");
+    }, 30_000);
+
     test("hold writes the file and returns only once no autostart run holds the lock", () => {
       const { env } = sandbox(3);
       const run_ = path.join(env.MCTL_BRIDGE_HOME!, "run");
