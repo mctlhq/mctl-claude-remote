@@ -76,7 +76,8 @@ case "$1" in
     if grep -qx "$2" $D/running 2>/dev/null; then echo running; exit 0; fi
     echo absent; exit 3 ;;
   start) [ -e $D/start.sleep ] && sleep $(cat $D/start.sleep); [ ${startRc} -eq 0 ] && touch $D/started; exit ${startRc} ;;
-  prompt) cat $D/prompt.json 2>/dev/null || exit 1 ;;
+  prompt)
+    cat $D/prompt.json 2>/dev/null || exit 1 ;;
   *) exit 0 ;;
 esac`);
   return {
@@ -359,6 +360,73 @@ describe("autostart", () => {
     });
   });
 
+  describe("dialogs are never answered, the development-channel warning included", () => {
+    const devDetail = [
+      "WARNING: Loading development channels",
+      "Channels: server:mctl-bridge",
+      "\u276f 1. I am using this for local development",
+      "2. Exit",
+      "enter to confirm \u00b7 esc to cancel",
+    ];
+    const pending = (detail: string[], kind = "dialog") => JSON.stringify({ pending: true, prompt: { kind, question: null, options: [], detail }, hash: "34c6040abf19" });
+    const files = (prompt: string) => ({ "sessions.json": sessions([dead("a"), slot("b")]), running: "a\n", "prompt.json": prompt });
+    const typed = (b: Box) => b.calls().filter((c) => c.startsWith("slot.sh keys"));
+
+    for (const [name, prompt] of [
+      ["the development-channel warning", pending(devDetail)],
+      ["a permission prompt", pending(devDetail, "permission")],
+      ["folder trust", pending(["Quick safety check: is this a project you trust?", "\u276f 1. Yes, I trust this folder", "enter to confirm"])],
+    ] as const) {
+      test(`${name}: NEEDS-DIALOG, exit 3, nothing typed`, () => {
+        const b = box(files(prompt));
+        const r = run(AUTOSTART, b.env);
+        expect(typed(b)).toEqual([]);
+        expect(r.out).toContain("slot a NEEDS-DIALOG");
+        expect(r.out).toContain("nothing was pressed");
+        expect(r.code).toBe(3);
+      });
+    }
+  });
+
+  describe("a hold file keeps a slot the operator stopped down", () => {
+    test("held slot: skipped, not started; the other slot is still handled", () => {
+      const b = box({ "sessions.json": sessions([dead("a"), dead("b")]), "after.json": sessions([dead("a"), slot("b")]) });
+      fs.mkdirSync(path.join(b.dir, "H", "run"), { recursive: true });
+      fs.writeFileSync(path.join(b.dir, "H", "run", "slot-a.hold"), "stopped by hand\n");
+      const r = run(AUTOSTART, b.env);
+      expect(r.out).toContain("slot a held by run/slot-a.hold");
+      expect(b.calls().filter((c) => c.startsWith("slot.sh start"))).toEqual(["slot.sh start b /work/b"]);
+      expect(r.code).toBe(1); // a hold is exit 1, even with the other slot healthy
+    });
+
+    test("a dangling symlink as the hold file still holds", () => {
+      const b = box({ "sessions.json": sessions([dead("a"), slot("b")]) });
+      const run_ = path.join(b.dir, "H", "run");
+      fs.mkdirSync(run_, { recursive: true });
+      fs.symlinkSync(path.join(b.dir, "gone"), path.join(run_, "slot-a.hold"));
+      const r = run(AUTOSTART, b.env);
+      expect(starts(b)).toEqual([]);
+      expect(r.out).toContain("slot a held by run/slot-a.hold");
+      expect(r.code).toBe(1);
+    });
+
+    test("a hold location that cannot be read is UNKNOWN (exit 2), never 'no hold'", () => {
+      const b = box({ "sessions.json": sessions([dead("a"), slot("b")]) });
+      const run_ = path.join(b.dir, "H", "run");
+      fs.mkdirSync(run_, { recursive: true });
+      // the fake CLI takes search permission away from run/ once the bridge is up (the lock is already held)
+      fs.writeFileSync(path.join(b.dir, "cli"), fs.readFileSync(path.join(b.dir, "cli"), "utf8").replace('[ "$1" = sessions ] || exit 9', `[ "$1" = sessions ] || exit 9\nchmod 000 ${JSON.stringify(run_)}`));
+      try {
+        const r = run(AUTOSTART, b.env);
+        expect(r.out).toContain("UNKNOWN slot a: cannot tell whether run/slot-a.hold exists");
+        expect(starts(b)).toEqual([]);
+        expect(r.code).toBe(2);
+      } finally {
+        fs.chmodSync(run_, 0o700);
+      }
+    });
+  });
+
   describe("queued tasks are cancelled by a new registration: do not start over them", () => {
     const queued = (slotName: string) => JSON.stringify({ ok: true, open: [{ id: "t-1", kind: "task", state: "queued", slot: slotName }] });
 
@@ -386,7 +454,7 @@ describe("autostart", () => {
     });
   });
 
-  test("the start dialog: stops at needs-dialog, exit 3, never presses a key", () => {
+  test("any start dialog: stops at needs-dialog, exit 3, never presses a key", () => {
     const b = box({
       "sessions.json": sessions([dead("a"), slot("b")]),
       "prompt.json": JSON.stringify({ pending: true, prompt: { kind: "dialog", detail: ["secret-looking text"] }, hash: "0123456789ab" }),
@@ -396,13 +464,17 @@ describe("autostart", () => {
     expect(r.out).toContain("slot a NEEDS-DIALOG kind=dialog hash=0123456789ab");
     expect(r.out).not.toContain("secret-looking");
     expect(b.calls().some((c) => c.startsWith("slot.sh keys"))).toBe(false);
-    expect(fs.readFileSync(path.join(OPS, "slot-autostart.py"), "utf8")).not.toMatch(/"keys"/);
+    // the script never types into a slot
+    const src = fs.readFileSync(path.join(OPS, "slot-autostart.py"), "utf8");
+    expect(src).not.toMatch(/"keys"|"confirm"/);
   });
 
-  test("the launchd template is boot-only: RunAtLoad, no StartInterval, no KeepAlive", () => {
+  test("the launchd template: at load and every 5 minutes, never KeepAlive", () => {
     const plist = fs.readFileSync(path.join(OPS, "com.mctl.bridge-slot-autostart.plist"), "utf8");
     expect(plist).toContain("<key>RunAtLoad</key><true/>");
-    expect(plist).not.toMatch(/StartInterval|KeepAlive|StartCalendarInterval|WatchPaths/);
+    expect(plist).toContain("<key>StartInterval</key><integer>300</integer>");
+    expect(plist).not.toMatch(/KeepAlive|StartCalendarInterval|WatchPaths/);
+    expect(plist).not.toContain("CONFIRM");
   });
 
   test("a task queued after the first queue read is caught by the read right before the start", () => {
@@ -683,6 +755,52 @@ describe("slot.sh status and start's process check", () => {
         expect(r.stderr).toContain("UNKNOWN");
       }
     });
+
+    test("hold never writes through an existing hold entry (a link to another file)", () => {
+      const { env, dir } = sandbox(3);
+      const run_ = path.join(env.MCTL_BRIDGE_HOME!, "run");
+      fs.mkdirSync(run_, { recursive: true });
+      const victim = path.join(dir, "victim");
+      fs.writeFileSync(victim, "keep me");
+      fs.symlinkSync(victim, path.join(run_, "slot-a.hold"));
+      const r = sh(["hold", "a"], env);
+      expect(r.status).toBe(0);
+      expect(fs.readFileSync(victim, "utf8")).toBe("keep me");
+    }, 30_000);
+
+    test("hold writes the file and returns only once no autostart run holds the lock", async () => {
+      const { env } = sandbox(3);
+      const run_ = path.join(env.MCTL_BRIDGE_HOME!, "run");
+      fs.mkdirSync(run_, { recursive: true });
+      const lock = path.join(run_, "slot-autostart.lock");
+      // a "run in progress": takes the autostart lock, says so, and keeps it until killed
+      const locker = () => {
+        const p = spawn("/usr/bin/python3", ["-I", "-c", "import fcntl,os,sys,time\nfd=os.open(sys.argv[1],os.O_RDWR|os.O_CREAT,0o600); fcntl.flock(fd,fcntl.LOCK_EX); print('locked',flush=True); time.sleep(60)", lock], { stdio: ["ignore", "pipe", "ignore"] });
+        const locked = new Promise<void>((ok, bad) => {
+          p.stdout!.on("data", (d) => String(d).includes("locked") && ok());
+          p.on("exit", () => bad(new Error("lock helper exited before it held the lock")));
+        });
+        return { p, locked };
+      };
+      const exited = (p: ReturnType<typeof spawn>) => new Promise<number | null>((ok) => p.on("exit", (c) => ok(c)));
+      const h1 = locker();
+      await h1.locked; // the lock is really held, not merely the file created
+      const hold = spawn("zsh", [path.join(OPS, "slot.sh"), "hold", "a"], { env, stdio: "ignore" });
+      const done = exited(hold);
+      const early = await Promise.race([done.then(() => "exited"), new Promise((ok) => setTimeout(() => ok("waiting"), 1500))]);
+      expect(early).toBe("waiting"); // cannot return while a run holds the lock, however slow the scheduler
+      expect(fs.existsSync(path.join(run_, "slot-a.hold"))).toBe(true); // written before the wait
+      h1.p.kill();
+      expect(await done).toBe(0);
+      // a run that does not finish in time: hold is written, the command fails loudly
+      const h2 = locker();
+      await h2.locked;
+      const r2 = sh(["hold", "b"], { ...env, MCTL_BRIDGE_HOLD_WAIT_S: "1" });
+      h2.p.kill();
+      expect(r2.status).toBe(1);
+      expect(r2.stderr).toContain("did not finish in time");
+      expect(fs.existsSync(path.join(run_, "slot-b.hold"))).toBe(true);
+    }, 40_000);
 
     test("start refuses when it cannot tell whether the slot runs, and when it runs", () => {
       const unknown = sandbox(1);

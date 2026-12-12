@@ -17,6 +17,8 @@
     <key>MCTL_BRIDGE_AUTOSTART_SLOTS</key><string>a=@SLOT_A_REPO@ b=@SLOT_B_REPO@</string>
   </dict>
   <key>RunAtLoad</key><true/>
+  <!-- Every 5 minutes as well: a run is idempotent (a live slot is untouched) and takes a lock. -->
+  <key>StartInterval</key><integer>300</integer>
   <key>ProcessType</key><string>Background</string>
   <key>StandardOutPath</key><string>/dev/null</string>
   <key>StandardErrorPath</key><string>/dev/null</string>

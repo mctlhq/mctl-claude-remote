@@ -299,11 +299,16 @@ External scheduler (cron, a CI schedule, any monitor); the alert channel is the 
 On the host itself the same command can run from a launchd job with `StartInterval` 300.
 
 **`ops/slot-autostart.sh`** (a wrapper for `ops/slot-autostart.py`; launchd template
-`ops/com.mctl.bridge-slot-autostart.plist`) starts the slots after a boot. The template is **boot-only**:
-`RunAtLoad`, no `StartInterval`, no `KeepAlive`. It does not supervise: launchd runs it when the job is
-loaded (at login or boot), and again whenever the job is reloaded (`launchctl bootout` then `bootstrap`,
-or `kickstart`), which can start a deliberately stopped slot again within the same boot. A slot that
-should not come back must be left out of `MCTL_BRIDGE_AUTOSTART_SLOTS` (`a=<repo dir> b=<repo dir>`, shell-style words, quote a dir that
+`ops/com.mctl.bridge-slot-autostart.plist`) starts the slots after a boot and keeps them up. The template
+runs it at load (`RunAtLoad`) and **every 5 minutes** (`StartInterval` 300), never `KeepAlive`. Until
+2026-12-12 it was boot-only; on 2026-12-11 the one boot run gave up before the start dialog rendered, and
+both slots sat at that dialog for 23 hours. A run is idempotent and takes a lock, so a live slot costs one
+`sessions` read. A slot stopped on purpose is kept down by a hold file `<bridge-dir>/run/slot-<name>.hold`
+(any content; delete it to let the slot come back). Use `slot.sh hold <name>` rather than writing it by
+hand: it writes the file and then waits for the autostart lock, so when it returns no run that checked
+before the file existed can still start it; then `slot.sh stop`. A held slot is exit 1; the file is checked on entry
+and again right before a start, any entry holds (a dangling link too), and a hold location that cannot be read is
+UNKNOWN (exit 2). A slot can also be kept down by leaving it out of `MCTL_BRIDGE_AUTOSTART_SLOTS` (`a=<repo dir> b=<repo dir>`, shell-style words, quote a dir that
 has a space, nothing is globbed). Detecting a slot that dies later is the heartbeat check's job.
 
 Per slot, in order:
@@ -335,10 +340,13 @@ resets the slot's Valkey user (`ACL SETUSER`, `SADD slots-allowed`, `ACL SAVE`),
 files, and the new registration settles the dead session's other open tasks as `delivery_unknown`
 (for the operator to resolve) and resets the busy flag. The script itself never writes to Valkey.
 
-It never presses a key. `slot.sh start` ends at the development-channel dialog, which this repository
-leaves to the orchestrator or the operator, so autostart only reads `slot.sh prompt`: the line says
-`NEEDS-DIALOG kind=... hash=...` (kind and hash, never the text) and the exit is 3. Until the dialog rule
-for the orchestrator (#191) is in place, expect exit 3 after every boot.
+It never presses a key. Every dialog, the development-channel warning a fresh start ends at included, stays
+with the orchestrator or the operator: the line says `NEEDS-DIALOG kind=... hash=...` (kind and hash, never
+the text) and the exit is 3. The waker notices the same pending dialog and nudges the orchestrator.
+
+`slot.sh prompt` matches a dialog footer case-insensitively since 2026-12-12: Claude Code 2.1.3xx writes
+"enter to confirm · esc to cancel" in lower case, and the old case-sensitive match reported such a screen as
+"no dialog" to autostart and to the waker alike.
 
 Exit codes: 0 all live or started and registered; 1 a start failed, a hold, a slot that did not register,
 another run active; 2 could not observe (bridge not ready, malformed reply, unknown process state,

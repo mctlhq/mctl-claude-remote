@@ -25,9 +25,17 @@ the slot's Valkey user (ACL SETUSER, SADD slots-allowed, ACL SAVE), rewrites the
 new registration turns the dead session's other open tasks into delivery_unknown (for the operator)
 and resets the busy flag. This script itself never writes to Valkey.
 
-It never presses a key. `slot.sh start` ends at the development-channel dialog, which this repository
-leaves to the orchestrator or the operator; when the slot has not registered and a dialog is waiting,
-the status line says NEEDS-DIALOG (kind and hash only) and the exit is 3.
+It never presses a key. Dialogs (the development-channel warning `slot.sh start` ends at, permission
+prompts, anything else) stay with the orchestrator or the operator: when the slot has not registered
+and a dialog is waiting, the status line says NEEDS-DIALOG (kind and hash only) and the exit is 3.
+
+Since 2026-12-12 launchd also runs it every 5 minutes (StartInterval), not only at load: on 11.12 the
+dialog rendered after the one boot run had given up ("shows no dialog"), and both slots sat at it for
+23 hours. A slot the operator stopped on purpose is kept down by a hold file <bridge-dir>/run/slot-<name>.hold
+(any content; `slot.sh hold <name>` writes it and then waits for a run in progress to finish, so no run
+can still start it after it returns): such a slot is skipped (exit 1) and nothing is started; the file is checked on
+entry and again right before a start. A hold location that cannot be read is UNKNOWN
+(exit 2), never "no hold".
 
 One run at a time: an exclusive lock on <bridge-dir>/run/slot-autostart.lock that the kernel drops when
 the process dies; a run that cannot take it touches no log file. ONE deadline (MCTL_BRIDGE_AUTOSTART_DEADLINE_S;
@@ -183,7 +191,9 @@ class Run:
             d = json.loads(out)
             if d["pending"] is True:
                 p = d.get("prompt") or {}
-                return ("pending", str(p.get("kind", "?"))[:20], str(d.get("hash") or "?")[:12])
+                detail = p.get("detail")
+                detail = tuple(str(x) for x in detail) if isinstance(detail, list) else ()
+                return ("pending", str(p.get("kind", "?"))[:20], str(d.get("hash") or "?")[:12], detail)
             if d["pending"] is False:
                 return ("none",)
         except Exception:  # a timed-out or garbled read: UNKNOWN, never "no dialog". (Signals and the deadline are BaseException and pass.)
@@ -205,7 +215,46 @@ class Run:
         self.note(2)
         return 0
 
+    def held(self, slot):
+        """True / False / None (UNKNOWN): an unreadable hold file location is not "no hold"."""
+        try:
+            os.lstat(os.path.join(self.home, "run", "slot-%s.hold" % slot))  # any entry holds, a dangling link too
+            return True
+        except FileNotFoundError:
+            return False
+        except OSError:
+            return None
+
+    def hold_stop(self, slot):
+        """Checked on entry and again right before every start or key. True = stop here (logged, noted)."""
+        h = self.held(slot)
+        if h is False:
+            return False
+        if h is None:
+            self.say("UNKNOWN slot %s: cannot tell whether run/slot-%s.hold exists; nothing started" % (slot, slot))
+            self.note(2)
+        else:
+            self.say("slot %s held by run/slot-%s.hold: skipped, nothing started" % (slot, slot))
+            self.note(1)
+        return True
+
+    def wait_registered(self):
+        """True registered; False not registered (the last read was clean); None UNKNOWN (the last read failed)."""
+        last_ok = False
+        for j in range(self.reg_tries):
+            try:
+                if self.sessions([self._slot])[self._slot][0] == "live":
+                    return True
+                last_ok = True
+            except L.Unknown:
+                last_ok = False
+            self.pause()
+        return False if last_ok else None
+
     def one(self, slot, repo):
+        self._slot = slot
+        if self.hold_stop(slot):
+            return
         try:
             states = self.sessions([slot])
         except L.Unknown as e:
@@ -227,6 +276,8 @@ class Run:
         else:
             if self.start_gate(slot, det) is not True:
                 return
+            if self.hold_stop(slot):  # the operator may have stopped it during the checks above
+                return
             try:
                 rc, _ = L.run_cmd([self.slot_sh, "start", slot, repo], self.budget(self.start_cap))
             except L.Unknown:
@@ -236,13 +287,12 @@ class Run:
             if rc != 0:
                 self.say("slot %s start FAILED (slot.sh start exited %s)" % (slot, rc))
                 return self.note(1)
-        for j in range(self.reg_tries):
-            try:
-                if self.sessions([slot])[slot][0] == "live":
-                    return self.say("slot %s started and registered" % slot)
-            except L.Unknown:
-                pass
-            self.pause()
+        w = self.wait_registered()
+        if w:
+            return self.say("slot %s started and registered" % slot)
+        if w is None:
+            self.say("UNKNOWN slot %s: the registration could not be read (sessions failed)" % slot)
+            return self.note(2)
         d = self.dialog(slot)
         if d[0] == "pending":
             self.say("slot %s NEEDS-DIALOG kind=%s hash=%s: waiting for the orchestrator or the operator, nothing was pressed" % (slot, d[1], d[2]))

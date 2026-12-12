@@ -117,6 +117,11 @@ elif mode == "single":
 elif mode == "dialog":
     W(" Quick safety check: is this a project you trust?\r\n")
     W(" \u276f No, exit\r\n   Yes, I trust this folder\r\n Enter to confirm \u00b7 Esc to cancel\r\n")
+elif mode == "devchannels":
+    # Claude Code 2.1.3xx: the development-channel warning, footer in lower case
+    W(" WARNING: Loading development channels\r\n")
+    W(" Channels: server:mctl-bridge\r\n")
+    W(" \u276f 1. I am using this for local development\r\n   2. Exit\r\n enter to confirm \u00b7 esc to cancel\r\n")
 elif mode == "bare":
     # sequences with NO parameter, which a real TUI sends most (ESC[K, ESC[A, ESC[H, ESC 7 / ESC 8)
     W("old text here\r\x1b[Knew\r\n")                      # erase to end of line, then rewrite
@@ -331,6 +336,28 @@ class RenderedScreen(unittest.TestCase):
         p = self.prompt()["prompt"]
         self.assertEqual(p["kind"], "dialog")
         self.assertIn("Yes, I trust this folder", "\n".join(p["detail"]))
+
+    def test_a_lower_case_footer_dialog_is_pending(self):
+        self.start("devchannels")
+        self.assertTrue(wait_for(lambda: self.prompt()["pending"]))
+        p = self.prompt()["prompt"]
+        self.assertEqual(p["kind"], "dialog")
+        self.assertIn("Loading development channels", "\n".join(p["detail"]))
+
+    def test_a_key_request_cut_off_by_the_read_deadline_is_not_typed(self):
+        import socket
+        self.start("devchannels")
+        self.assertTrue(wait_for(lambda: self.prompt()["pending"]))
+        s_ = socket.socket(socket.AF_UNIX); s_.connect(os.path.join(self.d, "ctl.sock"))
+        s_.sendall(b"K\r")  # never closes its write side
+        s_.settimeout(6)
+        self.assertEqual(s_.recv(16), b"bad"); s_.close()
+        time.sleep(0.5)
+        self.assertNotIn("GOT-KEYS", run("show", self.d, "50").stdout, "an incomplete K request typed")
+        s_ = socket.socket(socket.AF_UNIX); s_.connect(os.path.join(self.d, "ctl.sock"))
+        s_.sendall(b"S")  # nor is any other request: the host would otherwise be held up and then answer
+        s_.settimeout(6)
+        self.assertEqual(s_.recv(16), b"bad"); s_.close()
 
     def test_a_question_with_a_single_numbered_line_is_not_a_permission_prompt(self):
         self.start("single")

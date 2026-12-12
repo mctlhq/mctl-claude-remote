@@ -174,7 +174,10 @@ DASHED = re.compile(r"^[\s╌┄┈─━│]*$")
 QUESTION = re.compile(r"^\s*(?:Do you want to|Would you like to|Allow)\b.*\?\s*$")
 OPTION = re.compile(r"^\s*[❯>]?\s*(\d+)\.\s+(\S.*?)\s*$")
 BACK_LIMIT = 400  # scrollback lines a prompt box may extend above the screen
-FOOTER = re.compile(r"Enter to confirm|Esc to cancel|Press Enter to continue")
+# Case-insensitive: Claude Code 2.1.3xx writes "enter to confirm · esc to cancel" in lower case. With the
+# old case-sensitive match the development-channel dialog went unseen on 2026-12-11 and two slots sat at
+# it for 23 hours while every reader reported "no dialog".
+FOOTER = re.compile(r"enter to confirm|esc to cancel|press enter to continue", re.IGNORECASE)
 
 def find_prompt(lines, back=()):
     """The prompt or dialog the screen is waiting on, or None. `lines` is the visible screen;
@@ -293,15 +296,20 @@ def serve(d, argv):
         if srv not in r: continue
         c, _ = srv.accept()
         try:
-            req = b""; c.settimeout(2)
+            req = b""; c.settimeout(2); complete = False; read_end = time.time() + 2
             try:
                 while True:
+                    left = read_end - time.time()
+                    if left <= 0: break  # 2 s for the whole request, not per byte: then it is cut off
+                    c.settimeout(left)
                     x = c.recv(65536)
-                    if not x: break
+                    if not x: complete = True; break
                     req += x
             except socket.timeout: pass
             cmd, arg = req[:1], req[1:]
-            if cmd == b"K" and alive: os.write(fd, arg); c.sendall(b"ok")
+            if not complete:
+                c.sendall(b"bad")  # a request cut off by the read deadline is never served (no half key sequence)
+            elif cmd == b"K" and alive: os.write(fd, arg); c.sendall(b"ok")
             elif cmd == b"K": c.sendall(b"dead")
             elif cmd == b"P": c.sendall(b"alive" if alive else b"dead")
             elif cmd == b"S": c.sendall(buf)
