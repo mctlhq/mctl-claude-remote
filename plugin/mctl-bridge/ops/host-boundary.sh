@@ -3,7 +3,7 @@
 # slot B's credentials, the orchestrator's credentials or the Codex control socket.
 #
 #   sudo zsh ops/host-boundary.sh <operator user> <slot> [<slot> ...]
-#   e.g. sudo zsh ops/host-boundary.sh dmitriimashkov a b
+#   e.g. sudo zsh ops/host-boundary.sh <user> a b
 #
 # Needs root, run it yourself. It does exactly this and nothing else:
 #   1. creates a hidden, non-admin macOS user `mctl-slot-<slot>` per slot with dscl (no
